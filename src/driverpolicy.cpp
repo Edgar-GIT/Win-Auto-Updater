@@ -51,13 +51,24 @@ bool excludeDriversFromWindowsUpdate(std::wstring* detail) {
 }
 
 bool includeDriversInWindowsUpdate(std::wstring* detail) {
-    const bool policyOk =
-        writeDword(HKEY_LOCAL_MACHINE, kWuPolicyPath, L"ExcludeWUDriversInQualityUpdate", 0, detail);
+    // Back to the Windows default: no policy value at all (a value under
+    // Policies\ makes Settings say "some settings are managed by your
+    // organization"), and automatic driver downloads on (SearchOrderConfig=1).
+    bool policyOk = true;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kWuPolicyPath, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        const LONG removed = RegDeleteValueW(key, L"ExcludeWUDriversInQualityUpdate");
+        policyOk = removed == ERROR_SUCCESS || removed == ERROR_FILE_NOT_FOUND;
+        RegCloseKey(key);
+    }
+    if (!policyOk && detail) {
+        *detail = L"Could not remove ExcludeWUDriversInQualityUpdate.";
+    }
     const bool searchOk =
-        writeDword(HKEY_LOCAL_MACHINE, kDriverSearchPath, L"SearchOrderConfig", 3, detail);
+        writeDword(HKEY_LOCAL_MACHINE, kDriverSearchPath, L"SearchOrderConfig", 1, detail);
     const bool ok = policyOk && searchOk;
     if (ok && detail) {
-        *detail = L"Windows Update driver installation has been restored to the default.";
+        *detail = L"Windows Update may install hardware drivers again (Windows default).";
     }
     return ok;
 }

@@ -36,6 +36,12 @@ DEFINE_GUID(IID_IInstallationCompletedCallback, 0x45f4f6f3, 0xd602, 0x4f98, 0x9a
 
 // Coclass GUID (NOT the interface IID 07F7438C-...). Using the IID as CLSID was
 // causing CoCreateInstance to fail every time, then falling back to Copy().
+// Automatic Updates coclass / IAutomaticUpdates (wuapi.idl).
+DEFINE_GUID(kClsidAutoUpdate, 0xbfe18e9c, 0x6d87, 0x4450, 0xb3, 0x7c, 0xe0, 0x2f, 0x0b, 0x37, 0x38,
+            0x03);
+DEFINE_GUID(kIidAutomaticUpdates, 0x673425bf, 0xc082, 0x4c7c, 0xbd, 0xfd, 0x56, 0x94, 0x64, 0xb8,
+            0xe0, 0xce);
+
 DEFINE_GUID(CLSID_UpdateCollection, 0x13639463, 0x00db, 0x4646, 0x80, 0x3d, 0x52, 0x80, 0x26,
             0x14, 0x0d, 0x88);
 
@@ -91,6 +97,10 @@ CallbackObj* makeCallback() {
 }
 
 constexpr const wchar_t* kSearchCriteria = L"IsInstalled=0 and IsHidden=0";
+// Same search limited to one kind of update. WUA classifies every update as
+// either software (Windows, Office, Defender, .NET, ...) or a hardware driver.
+constexpr const wchar_t* kSoftwareCriteria = L"IsInstalled=0 and IsHidden=0 and Type='Software'";
+constexpr const wchar_t* kDriverCriteria = L"IsInstalled=0 and IsHidden=0 and Type='Driver'";
 constexpr int kAsyncPollMs = 250;
 constexpr int kAsyncTimeoutMinutes = 180;
 
@@ -1219,6 +1229,92 @@ std::vector<std::wstring> UpdateEngine::listPendingTitles(std::wstring* error) {
     return titles;
 }
 
+const wchar_t* UpdateEngine::criteria() const {
+    switch (scope_) {
+        case Scope::SoftwareOnly:
+            return kSoftwareCriteria;
+        case Scope::DriversOnly:
+            return kDriverCriteria;
+        case Scope::All:
+            break;
+    }
+    return kSearchCriteria;
+}
+
+bool UpdateEngine::refreshSettingsPage(std::wstring* detail) {
+    std::wstring notes;
+    bool started = false;
+
+    // 1. UsoClient (Windows 10 1709+ / 11): the same scan as pressing "Check for
+    //    updates" in Settings. That scan is what stamps the page's "Last checked".
+    wchar_t systemDir[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(systemDir, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        const auto uso = std::filesystem::path(systemDir) / L"UsoClient.exe";
+        std::error_code ec;
+        if (std::filesystem::exists(uso, ec)) {
+            for (const wchar_t* verb : {L"StartInteractiveScan", L"StartScan"}) {
+                DWORD code = 1;
+                if (runHiddenTool(uso, verb, 60000, &code)) {
+                    notes += L"UsoClient " + std::wstring(verb) + L" (exit " + std::to_wstring(code) +
+                             L"). ";
+                    if (code == 0) {
+                        started = true;
+                        break;
+                    }
+                } else {
+                    notes += L"UsoClient " + std::wstring(verb) + L" did not run. ";
+                }
+            }
+        } else {
+            notes += L"UsoClient.exe not present. ";
+        }
+    }
+
+    // 2. The documented Automatic Updates API: on builds where UsoClient is
+    //    missing or ignored, DetectNow hands the scan to the same service.
+    {
+        ComInitializer com(COINIT_MULTITHREADED);
+        if (com.ok()) {
+            ComPtr<IAutomaticUpdates> automatic;
+            HRESULT hr = CoCreateInstance(kClsidAutoUpdate, nullptr, CLSCTX_ALL, kIidAutomaticUpdates,
+                                          reinterpret_cast<void**>(automatic.put()));
+            if (SUCCEEDED(hr) && automatic) {
+                hr = automatic->DetectNow();
+                if (SUCCEEDED(hr)) {
+                    started = true;
+                    notes += L"AutomaticUpdates.DetectNow OK.";
+                } else {
+                    notes += L"DetectNow failed (" + formatError(hr) + L").";
+                }
+            } else {
+                notes += L"AutomaticUpdates unavailable (" + formatError(hr) + L").";
+            }
+        }
+    }
+
+    if (detail) {
+        *detail = notes;
+    }
+    return started;
+}
+
+bool UpdateEngine::rescanDevices(std::wstring* detail) {
+    wchar_t systemDir[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(systemDir, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) {
+        return false;
+    }
+    const auto pnputil = std::filesystem::path(systemDir) / L"pnputil.exe";
+    DWORD code = 1;
+    const bool ran = runHiddenTool(pnputil, L"/scan-devices", 120000, &code);
+    if (detail) {
+        *detail = ran ? L"pnputil /scan-devices (exit " + std::to_wstring(code) + L")."
+                      : L"pnputil /scan-devices did not run.";
+    }
+    return ran && code == 0;
+}
+
 void UpdateEngine::refreshFinished() {
     totals_.finished = totals_.installed + totals_.skipped + totals_.failed;
 }
@@ -1349,11 +1445,15 @@ UpdateEngine::Result UpdateEngine::runCycle() {
         searcher->put_ServerSelection(ssWindowsUpdate);
         searcher->put_IncludePotentiallySupersededUpdates(VARIANT_FALSE);
 
-        notify(Phase::Searching, L"A procurar atualizações no Windows Update...");
-        log(L"Searching Windows Update catalog...");
+        notify(Phase::Searching, scope_ == Scope::DriversOnly
+                                     ? L"A procurar drivers para todos os dispositivos..."
+                                     : (scope_ == Scope::SoftwareOnly
+                                            ? L"A procurar atualizações do Windows (sem drivers)..."
+                                            : L"A procurar atualizações no Windows Update..."));
+        log(std::wstring(L"Searching Windows Update catalog (") + criteria() + L")...");
 
         ComPtr<ISearchResult> searchResult;
-        hr = searcher->Search(BStr(kSearchCriteria), searchResult.put());
+        hr = searcher->Search(BStr(criteria()), searchResult.put());
         if (FAILED(hr) || !searchResult) {
             result.message = L"Update search failed (" + formatError(hr) + L").";
             return result;
@@ -1400,7 +1500,7 @@ UpdateEngine::Result UpdateEngine::runCycle() {
                 Sleep(kPollIntervalMs);
 
                 ComPtr<ISearchResult> finalResult;
-                hr = searcher->Search(BStr(kSearchCriteria), finalResult.put());
+                hr = searcher->Search(BStr(criteria()), finalResult.put());
                 if (SUCCEEDED(hr) && finalResult) {
                     ComPtr<IUpdateCollection> finalUpdates;
                     hr = finalResult->get_Updates(finalUpdates.put());
@@ -1470,6 +1570,24 @@ UpdateEngine::Result UpdateEngine::runCycle() {
             }
 
             const std::wstring title = updateTitle(update.get());
+
+            // The search is already limited to one type; this double-checks it so
+            // "only drivers" can never install a Windows update and vice versa.
+            if (scope_ != Scope::All) {
+                UpdateType type = utSoftware;
+                if (SUCCEEDED(update->get_Type(&type))) {
+                    const bool isDriver = type == utDriver;
+                    if (isDriver != (scope_ == Scope::DriversOnly)) {
+                        log(L"Skipped (" + std::wstring(isDriver ? L"driver" : L"not a driver") +
+                            L", outside this mode): " + title);
+                        ++skipped;
+                        totals_.skipped += 1;
+                        refreshFinished();
+                        notifyStats();
+                        continue;
+                    }
+                }
+            }
 
             if (!excludedTitles_.empty() &&
                 (excludedTitles_.count(title) > 0 ||
@@ -1631,7 +1749,7 @@ UpdateEngine::Result UpdateEngine::runCycle() {
             log(L"Verifying final state of " + std::to_wstring(failedTitles.size()) +
                 L" failed update(s)...");
             ComPtr<ISearchResult> verifySearch;
-            if (SUCCEEDED(searcher->Search(BStr(kSearchCriteria), verifySearch.put())) &&
+            if (SUCCEEDED(searcher->Search(BStr(criteria()), verifySearch.put())) &&
                 verifySearch) {
                 ComPtr<IUpdateCollection> stillPending;
                 if (SUCCEEDED(verifySearch->get_Updates(stillPending.put())) && stillPending) {

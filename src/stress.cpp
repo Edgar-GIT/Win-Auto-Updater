@@ -14,12 +14,14 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cwctype>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -485,9 +487,7 @@ Config loadConfig(const std::filesystem::path& executable) {
             out << L"; Tools live in helpers\\programas de teste. Macro/MacroHelper/\n";
             out << L"; stress.ini / uia_stress.ps1 also live under helpers\\.\n\n";
             out << L"; Run the test bench automatically after a successful update.\n";
-            out << L"AutoRunStress=1\n";
-            out << L"; Which bench: 0 = tools + macro (default), 1 = native tests (automatic).\n";
-            out << L"NativeTests=0\n\n";
+            out << L"AutoRunStress=1\n\n";
             out << L"; Replay the recorded macro (MacroHelper / Macro::play) after launch.\n";
             out << L"UseMacro=1\n";
             out << L"; Macro engine: python (MacroHelper.exe + macro.json) or cpp (legacy).\n";
@@ -556,7 +556,6 @@ Config loadConfig(const std::filesystem::path& executable) {
         else if (key == L"macrofile") config.macroFile = value;
         else if (key == L"macrogapms") config.macroGapMs = parseInt(value, config.macroGapMs);
         else if (key == L"autorunstress") config.autoRunStress = parseBool(value, config.autoRunStress);
-        else if (key == L"nativetests") config.nativeTests = parseBool(value, config.nativeTests);
     }
     return config;
 }
@@ -611,71 +610,162 @@ void focusProcessWindows(const std::wstring& processName) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
 }
 
-// After the macro starts powerMAX's GPU stress, try to raise that test window.
-// Fail-soft: missing window / focus denial is ignored.
-void focusPowerMaxGpuWindow() {
-    struct Ctx {
-        HWND gpu = nullptr;
-        HWND any = nullptr;
-    } ctx;
+std::wstring processNameOf(HWND window) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid == 0) {
+        return {};
+    }
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process == nullptr) {
+        return {};
+    }
+    wchar_t buffer[MAX_PATH]{};
+    DWORD size = MAX_PATH;
+    std::wstring name;
+    if (QueryFullProcessImageNameW(process, 0, buffer, &size) != 0) {
+        name = lower(std::filesystem::path(buffer).filename().wstring());
+    }
+    CloseHandle(process);
+    return name;
+}
 
+bool isPowerMaxProcess(const std::wstring& name) {
+    return _wcsnicmp(name.c_str(), L"powermax", 8) == 0;
+}
+
+// The other stress tools of the bench (FurMark's launcher and its render
+// window, Prime95, CrystalDiskMark, MemTest).
+bool isOtherTestTool(const std::wstring& name) {
+    return name.find(L"furmark") != std::wstring::npos || name.rfind(L"prime95", 0) == 0 ||
+           name.rfind(L"diskmark", 0) == 0 || name.rfind(L"memtest", 0) == 0;
+}
+
+struct ToolWindow {
+    HWND hwnd = nullptr;
+    std::wstring title;
+    long long area = 0;
+};
+
+std::vector<ToolWindow> powerMaxWindows() {
+    std::vector<ToolWindow> found;
     EnumWindows(
         [](HWND window, LPARAM param) -> BOOL {
-            auto* c = reinterpret_cast<Ctx*>(param);
-            if (IsWindowVisible(window) == 0) {
+            if (IsWindowVisible(window) == 0 || IsIconic(window) != 0) {
                 return TRUE;
             }
-            DWORD pid = 0;
-            GetWindowThreadProcessId(window, &pid);
-            if (pid == 0) {
+            if (!isPowerMaxProcess(processNameOf(window))) {
                 return TRUE;
             }
-            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if (process == nullptr) {
-                return TRUE;
-            }
-            wchar_t buffer[MAX_PATH]{};
-            DWORD size = MAX_PATH;
-            std::wstring name;
-            if (QueryFullProcessImageNameW(process, 0, buffer, &size) != 0) {
-                name = std::filesystem::path(buffer).filename().wstring();
-            }
-            CloseHandle(process);
-
-            const bool isPowerMax =
-                _wcsicmp(name.c_str(), L"powerMAX.exe") == 0 ||
-                _wcsicmp(name.c_str(), L"powerMAX_x64.exe") == 0 ||
-                _wcsicmp(name.c_str(), L"powerMAX_x32.exe") == 0;
-            if (!isPowerMax) {
-                return TRUE;
-            }
-
+            ToolWindow entry;
+            entry.hwnd = window;
             wchar_t title[256]{};
             GetWindowTextW(window, title, 256);
-            std::wstring upper = title;
-            std::transform(upper.begin(), upper.end(), upper.begin(),
+            entry.title = title;
+            std::transform(entry.title.begin(), entry.title.end(), entry.title.begin(),
                            [](wchar_t ch) { return static_cast<wchar_t>(std::towupper(ch)); });
-
-            c->any = window;
-            if (upper.find(L"GPU") != std::wstring::npos ||
-                upper.find(L"TEST") != std::wstring::npos ||
-                upper.find(L"OPENGL") != std::wstring::npos ||
-                upper.find(L"DIRECT") != std::wstring::npos ||
-                upper.find(L"STRESS") != std::wstring::npos) {
-                c->gpu = window;
-            }
+            RECT rc{};
+            GetWindowRect(window, &rc);
+            entry.area = static_cast<long long>(rc.right - rc.left) * (rc.bottom - rc.top);
+            reinterpret_cast<std::vector<ToolWindow>*>(param)->push_back(entry);
             return TRUE;
         },
-        reinterpret_cast<LPARAM>(&ctx));
+        reinterpret_cast<LPARAM>(&found));
+    return found;
+}
 
-    HWND target = ctx.gpu ? ctx.gpu : ctx.any;
-    if (target == nullptr) {
-        return;
+bool titleLooksLikeGpuTest(const std::wstring& upper) {
+    for (const wchar_t* key : {L"GPU", L"OPENGL", L"DIRECTX", L"DIRECT3D", L"D3D", L"VULKAN",
+                               L"RENDER", L"3D"}) {
+        if (upper.find(key) != std::wstring::npos) {
+            return true;
+        }
     }
-    ShowWindow(target, SW_RESTORE);
-    BringWindowToTop(target);
-    SetForegroundWindow(target);
-    SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    return false;
+}
+
+// Windows of the other test tools that sit above `window` in the z-order.
+std::vector<HWND> otherToolsAbove(HWND window) {
+    std::vector<HWND> above;
+    for (HWND w = GetWindow(window, GW_HWNDPREV); w != nullptr; w = GetWindow(w, GW_HWNDPREV)) {
+        if (IsWindowVisible(w) != 0 && isOtherTestTool(processNameOf(w))) {
+            above.push_back(w);
+        }
+    }
+    return above;
+}
+
+std::atomic<unsigned> g_powerMaxWatch{0};
+
+// Keeps powerMAX's GPU test window above the other test tools. FurMark's render
+// window in particular keeps coming to the front, so a single "bring to front"
+// after the macro was not enough: this watches for the whole bench.
+//  - powerMAX windows already open during the first seconds are its main UI;
+//    a window that appears later is the GPU test (a title with GPU / OpenGL /
+//    3D... wins when there are several).
+//  - That window is made "always on top" (works across processes without
+//    stealing focus) and re-raised whenever another tool gets above it.
+void watchPowerMaxGpuWindow() {
+    const unsigned id = ++g_powerMaxWatch;
+    std::thread([id] {
+        const ULONGLONG started = GetTickCount64();
+        constexpr ULONGLONG kBaselineMs = 6000;
+        constexpr ULONGLONG kWatchMs = 90ULL * 60ULL * 1000ULL;
+        std::vector<HWND> mainWindows;
+        HWND gpu = nullptr;
+        while (g_powerMaxWatch == id && GetTickCount64() - started < kWatchMs) {
+            Sleep(gpu != nullptr ? 400 : 1000);
+            const auto windows = powerMaxWindows();
+            const bool baseline = GetTickCount64() - started < kBaselineMs;
+            if (baseline) {
+                for (const ToolWindow& w : windows) {
+                    if (std::find(mainWindows.begin(), mainWindows.end(), w.hwnd) == mainWindows.end()) {
+                        mainWindows.push_back(w.hwnd);
+                    }
+                }
+                continue;
+            }
+            if (gpu != nullptr && (IsWindow(gpu) == 0 || IsWindowVisible(gpu) == 0)) {
+                gpu = nullptr;
+            }
+            if (gpu == nullptr) {
+                // Only windows that appeared after powerMAX's own UI; among
+                // them a GPU-looking title wins, otherwise the largest one.
+                const ToolWindow* best = nullptr;
+                for (const ToolWindow& w : windows) {
+                    if (std::find(mainWindows.begin(), mainWindows.end(), w.hwnd) != mainWindows.end()) {
+                        continue;
+                    }
+                    if (titleLooksLikeGpuTest(w.title)) {
+                        best = &w;
+                        break;
+                    }
+                    if (best == nullptr || w.area > best->area) {
+                        best = &w;
+                    }
+                }
+                if (best == nullptr) {
+                    continue;
+                }
+                gpu = best->hwnd;
+            }
+            const bool topmost = (GetWindowLongPtrW(gpu, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            const std::vector<HWND> above = otherToolsAbove(gpu);
+            // A tool that made itself "always on top" (FurMark's render window
+            // can) loses that flag, otherwise it would stay in the top band.
+            for (HWND w : above) {
+                if ((GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                    SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                }
+            }
+            if (!topmost || !above.empty()) {
+                SetWindowPos(gpu, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW |
+                                 SWP_ASYNCWINDOWPOS);
+            }
+        }
+    }).detach();
 }
 
 }  // namespace
@@ -762,6 +852,10 @@ Result launchTools(const Config& /*config*/, const Callbacks& callbacks) {
     Sleep(400);
     launchTool(L"MemTest", {L"memtest.exe", L"MemTest\\memtest.exe"});
 
+    // From now on powerMAX's GPU test window (once started, by the macro or by
+    // hand) stays above FurMark and the other tools.
+    watchPowerMaxGpuWindow();
+
     // Let MemTest's window appear, then stack it on top.
     Sleep(1500);
     focusProcessWindows(L"memtest.exe");
@@ -847,7 +941,6 @@ Result run(const Config& config, const Callbacks& callbacks, bool playMacro) {
                     log(L"Macro replay finished with errors (exit " + std::to_wstring(exitCode) +
                         L").");
                 }
-                focusPowerMaxGpuWindow();
             }
         }
     } else {
@@ -860,7 +953,6 @@ Result run(const Config& config, const Callbacks& callbacks, bool playMacro) {
                 macroFile.wstring());
             Macro::play(macro, log);
             log(L"Macro replay finished.");
-            focusPowerMaxGpuWindow();
         } else {
             log(L"No macro recorded yet. The tools are open — click \"Record macro\" in the "
                 L"app, do your clicks, then press F10.");

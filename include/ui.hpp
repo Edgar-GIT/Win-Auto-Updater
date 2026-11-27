@@ -51,17 +51,20 @@ void applyDarkFrame(HWND hwnd);
 
 // ---- theme ------------------------------------------------------------------
 namespace color {
-inline Color text() { return Color(255, 234, 240, 250); }
-inline Color muted() { return Color(255, 150, 163, 186); }
-inline Color dim() { return Color(255, 104, 118, 143); }
-inline Color cyan() { return Color(255, 61, 214, 245); }
-inline Color blue() { return Color(255, 79, 140, 255); }
-inline Color violet() { return Color(255, 150, 130, 255); }
-inline Color green() { return Color(255, 74, 222, 128); }
-inline Color amber() { return Color(255, 251, 191, 36); }
-inline Color red() { return Color(255, 248, 113, 113); }
-inline Color ink() { return Color(255, 5, 18, 33); }  // text on bright accents
-inline COLORREF frame() { return RGB(10, 15, 30); }
+// Neutral dark surfaces with a single accent, close to Windows 11's dark theme:
+// colour is kept for meaning (accent = action/progress, green/amber/red = state).
+inline Color text() { return Color(255, 236, 238, 241); }
+inline Color muted() { return Color(255, 160, 166, 176); }
+inline Color dim() { return Color(255, 112, 119, 130); }
+inline Color accent() { return Color(255, 96, 196, 255); }
+inline Color cyan() { return Color(255, 96, 196, 255); }
+inline Color blue() { return Color(255, 96, 196, 255); }
+inline Color violet() { return Color(255, 150, 160, 255); }
+inline Color green() { return Color(255, 76, 194, 108); }
+inline Color amber() { return Color(255, 228, 172, 64); }
+inline Color red() { return Color(255, 244, 103, 97); }
+inline Color ink() { return Color(255, 0, 0, 0); }  // text on the accent
+inline COLORREF frame() { return RGB(24, 26, 31); }
 }  // namespace color
 
 inline Color withAlpha(Color c, int alpha) {

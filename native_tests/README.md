@@ -4,8 +4,15 @@ Os testes próprios do Win Auto Updater: fazem o trabalho do MemTest, Prime95 / 
 CrystalDiskMark, FurMark, BatteryCare e do monitor de sensores sem abrir nenhuma
 ferramenta externa e sem macro.
 
-Tudo o que é desta funcionalidade vive nesta pasta. O resto do programa só ganhou dois
-botões e um interruptor, que lançam o mesmo executável noutro processo:
+> **Desligado da interface.** Enquanto não forem validados em PCs reais, os botões
+> "Nativos auto / manual" e o interruptor "Usar os testes nativos após atualizar" foram
+> retirados do atualizador (e a chave `NativeTests=` do `stress.ini` deixou de existir).
+> O código continua no executável e arranca à mão com as linhas abaixo. Para voltar a
+> ligar, ver o commit `a877534` (`src/app.cpp`, `include/app.hpp`, `resources/resource.h`,
+> `src/stress.cpp`, `include/stress.hpp`).
+
+Tudo o que é desta funcionalidade vive nesta pasta. O mesmo executável arranca-a noutro
+processo:
 
 ```
 SingleUpdate.exe --native-tests --auto     # tudo sozinho, com veredicto no fim

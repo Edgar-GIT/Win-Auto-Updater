@@ -73,7 +73,7 @@ private:
 
     // Layout is authored for this client size (96-DPI pixels) and scaled.
     static constexpr int kDesignW = 940;
-    static constexpr int kDesignH = 632;
+    static constexpr int kDesignH = 580;
     static constexpr UINT_PTR kRebootTimerId = 1;
     static constexpr UINT_PTR kAnimTimerId = 2;
     static constexpr UINT_PTR kRetryTimerId = 3;
@@ -142,6 +142,11 @@ private:
 
     UpdateStats stats_;    // owned/updated by the worker thread
     UpdateStats uiStats_;  // snapshot rendered by the UI thread
+    // The whole update session spans several reboots (state.json): counters of
+    // the runs before this one, and when the first run started (Unix seconds).
+    UpdateStats priorStats_;
+    std::atomic<long long> sessionStartUnix_{0};
+    long long doneSeconds_ = 0;  // total session time, frozen on the done screen
 
     int lastPercent_ = 0;
     RingPhase ringPhase_ = RingPhase::Preparing;
@@ -166,10 +171,6 @@ private:
     // Chooser decision: run the stress bench automatically once the update ends.
     bool autoStressAfterUpdate_ = true;
     bool autoStressStarted_ = false;
-    // Chooser decision: the bench that runs after the update is the app's own
-    // native tests instead of the tools + macro. Kept in helpers\stress.ini
-    // (NativeTests=) so it survives the restarts of an update.
-    bool nativeAfterUpdate_ = false;
     // Done-screen decision: keep the logon task so the tool reopens after every
     // restart until it is uninstalled.
     bool reopenAfterRestart_ = true;
@@ -218,7 +219,6 @@ private:
     void runStressTests();
     void openTestTools();
     void launchMonitorTools();
-    void launchNativeTests(bool automatic);
     void toggleRecording();
     void finishRecording();
     void applyHint(const std::wstring& hint);

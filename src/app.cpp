@@ -17,7 +17,6 @@
 #include <wininet.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <exception>
 #include <filesystem>
@@ -138,101 +137,17 @@ bool launchDetached(const std::filesystem::path& exe, const std::wstring& args,
     return true;
 }
 
-// Sets "Key=value" in an ini-style text file: rewrites the line when the key is
-// already there (outside any [section]), appends it otherwise. Everything else
-// in the file is left byte for byte as it was.
-bool writeIniValue(const std::filesystem::path& file, const std::string& key, const std::string& value) {
-    std::string content;
-    {
-        std::ifstream in(file, std::ios::binary);
-        if (in.is_open()) {
-            content.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-        }
-    }
-    // A UTF-16 file (Notepad's "Unicode") is not something this can edit safely.
-    if (content.size() >= 2 && ((static_cast<unsigned char>(content[0]) == 0xFF &&
-                                 static_cast<unsigned char>(content[1]) == 0xFE) ||
-                                (static_cast<unsigned char>(content[0]) == 0xFE &&
-                                 static_cast<unsigned char>(content[1]) == 0xFF))) {
-        return false;
-    }
-    const std::string eol = content.find("\r\n") != std::string::npos ? "\r\n" : "\n";
-    const auto lowered = [](std::string text) {
-        for (char& c : text) {
-            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        }
-        return text;
-    };
-    const std::string wanted = lowered(key);
-
-    std::string out;
-    bool replaced = false;
-    bool inSection = false;
-    size_t pos = 0;
-    while (pos < content.size()) {
-        size_t end = content.find('\n', pos);
-        const bool last = end == std::string::npos;
-        if (last) {
-            end = content.size();
-        }
-        std::string line = content.substr(pos, end - pos);
-        const bool hadCr = !line.empty() && line.back() == '\r';
-        if (hadCr) {
-            line.pop_back();
-        }
-        const size_t first = line.find_first_not_of(" \t");
-        if (first != std::string::npos && line[first] == '[') {
-            inSection = true;
-        }
-        const size_t eq = line.find('=');
-        if (!replaced && !inSection && first != std::string::npos && eq != std::string::npos &&
-            line[first] != ';' && line[first] != '#') {
-            std::string name = line.substr(first, eq - first);
-            while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
-                name.pop_back();
-            }
-            if (lowered(name) == wanted) {
-                line = key + "=" + value;
-                replaced = true;
-            }
-        }
-        out += line;
-        if (!last) {
-            out += hadCr ? "\r\n" : "\n";
-        }
-        pos = last ? content.size() : end + 1;
-    }
-    if (!replaced) {
-        // Top-level keys must stay above the first [section].
-        const std::string entry = key + "=" + value + eol;
-        const size_t section = out.find("\n[");
-        if (out.rfind('[', 0) == 0) {
-            out.insert(0, entry);
-        } else if (section != std::string::npos) {
-            out.insert(section + 1, entry);
-        } else {
-            if (!out.empty() && out.back() != '\n') {
-                out += eol;
-            }
-            out += entry;
-        }
-    }
-    std::ofstream output(file, std::ios::binary | std::ios::trunc);
-    if (!output.is_open()) {
-        return false;
-    }
-    output.write(out.data(), static_cast<std::streamsize>(out.size()));
-    return output.good();
-}
-
 const wchar_t* kGuideText =
     L"ATUALIZAÇÕES\r\n"
     L"  • Atualizar tudo — Windows + drivers + antivírus (respeita o filtro)\r\n"
-    L"  • Sem drivers — só Windows Update\r\n"
-    L"  • Só drivers — copia AMD/NVIDIA (sem Windows Update)\r\n"
-    L"  • Lenovo/ThinkPad — copia também o System Update para o Ambiente de Trabalho\r\n"
+    L"  • Só Windows — atualizações do Windows e antivírus, nunca um driver\r\n"
+    L"  • Só drivers — drivers de todos os dispositivos pelo Windows Update,\r\n"
+    L"    nunca uma atualização do Windows\r\n"
+    L"  • No fim: resolução máxima, instalador AMD/NVIDIA no Ambiente de Trabalho\r\n"
+    L"    (Lenovo/ThinkPad: também o System Update) e o painel Definições →\r\n"
+    L"    Windows Update fica com a verificação de hoje\r\n"
     L"  • Filtro de updates — verde = instalar, vermelho = bloquear\r\n"
-    L"  • Interruptores — testar após atualizar; e com que testes (nativos ou ferramentas + macro)\r\n"
+    L"  • Interruptor — testes automáticos após atualizar\r\n"
     L"  • Se a atualização falhar, a ferramenta fecha e reabre sozinha uma vez\r\n"
     L"\r\n"
     L"BANCADA DE TESTES / MACRO\r\n"
@@ -240,8 +155,6 @@ const wchar_t* kGuideText =
     L"  Ferramentas: helpers\\programas de teste\r\n"
     L"  1. Gravar macro → Abrir ferramentas → clicar → F10\r\n"
     L"  2. Testes automáticos — stress + replay da macro\r\n"
-    L"  • Nativos auto (beta) — RAM, CPU, disco, gráfica e bateria sozinhos, 5 min\r\n"
-    L"  • Nativos manual (beta) — uma janela por teste, para clicar à mão\r\n"
     L"  • Sensores — OpenHardwareMonitor (+ BatteryCare)\r\n"
     L"\r\n"
     L"Filtro: helpers\\update_filter.txt (passa entre PCs com a pasta helpers).\r\n"
@@ -319,6 +232,32 @@ std::wstring trimLeft(const std::wstring& value) {
 std::wstring firstLine(const std::wstring& value) {
     const auto end = value.find_first_of(L"\r\n");
     return end == std::wstring::npos ? value : value.substr(0, end);
+}
+
+long long unixNow() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER t{};
+    t.LowPart = ft.dwLowDateTime;
+    t.HighPart = ft.dwHighDateTime;
+    // 100 ns ticks since 1601 → seconds since 1970.
+    return static_cast<long long>(t.QuadPart / 10000000ULL) - 11644473600LL;
+}
+
+// "47 s", "12 min", "1 h 05 min".
+std::wstring formatDuration(long long seconds) {
+    if (seconds < 0) {
+        seconds = 0;
+    }
+    wchar_t buffer[48]{};
+    if (seconds < 60) {
+        swprintf(buffer, 48, L"%lld s", seconds);
+    } else if (seconds < 3600) {
+        swprintf(buffer, 48, L"%lld min", seconds / 60);
+    } else {
+        swprintf(buffer, 48, L"%lld h %02lld min", seconds / 3600, (seconds / 60) % 60);
+    }
+    return buffer;
 }
 
 std::wstring formatElapsed(unsigned long long ms) {
@@ -432,12 +371,8 @@ int App::run() {
 
     // Ensure Desktop\helpers\ + stress.ini / uia_stress.ps1 exist.
     Stress::ensureAssets(currentExecutable());
-    // Default the chooser's toggles to the AutoRunStress / NativeTests settings.
-    {
-        const Stress::Config stressConfig = Stress::loadConfig(currentExecutable());
-        autoStressAfterUpdate_ = stressConfig.autoRunStress;
-        nativeAfterUpdate_ = stressConfig.nativeTests;
-    }
+    // Default the chooser's "auto stress" toggle to the AutoRunStress setting.
+    autoStressAfterUpdate_ = Stress::loadConfig(currentExecutable()).autoRunStress;
     if (autoStressOverride_ >= 0) {
         autoStressAfterUpdate_ = autoStressOverride_ != 0;
     }
@@ -487,8 +422,9 @@ int App::run() {
             beginUpdate(mode);
             setPhase(retried_ ? L"Nova tentativa automática" : L"A retomar após reinício");
             setCurrent(mode == UpdateMode::NoDrivers
-                           ? L"A continuar (Windows sem drivers)..."
-                           : L"A continuar as atualizações Windows...");
+                           ? L"A continuar (só Windows, sem drivers)..."
+                           : (mode == UpdateMode::DriversOnly ? L"A continuar (só drivers)..."
+                                                              : L"A continuar as atualizações..."));
         } else if (autoRetryMode_ >= 0) {
             appendLog(L"Reabertura automática após erro — nova tentativa de atualização.");
             beginUpdate(static_cast<UpdateMode>(autoRetryMode_));
@@ -620,9 +556,9 @@ void App::initWidgets() {
     widgets_.clear();
     add(IDC_UPDATE, L"Atualizar tudo", L"Windows Update + drivers + antivírus", ButtonStyle::Primary,
         Icon::Download);
-    add(IDC_UPDATE_NO_DRIVERS, L"Sem drivers", L"Só Windows Update", ButtonStyle::Glass,
+    add(IDC_UPDATE_NO_DRIVERS, L"Só Windows", L"Sem drivers", ButtonStyle::Glass,
         Icon::Window);
-    add(IDC_UPDATE_DRIVERS_ONLY, L"Só drivers", L"AMD · NVIDIA · Lenovo", ButtonStyle::Glass,
+    add(IDC_UPDATE_DRIVERS_ONLY, L"Só drivers", L"Todos os dispositivos", ButtonStyle::Glass,
         Icon::Chip);
     add(IDC_CONFIGURE_UPDATES, L"Filtro de updates", L"Escolher o que instalar", ButtonStyle::Glass,
         Icon::Filter);
@@ -632,15 +568,8 @@ void App::initWidgets() {
         ButtonStyle::Accent, Icon::Play);
     add(IDC_OPEN_TOOLS, L"Abrir ferramentas", L"Sem macro", ButtonStyle::Glass, Icon::Grid);
     add(IDC_MONITOR, L"Sensores", L"Temperaturas", ButtonStyle::Glass, Icon::Pulse);
-    add(IDC_RECORD_MACRO, L"Gravar macro", L"MacroHelper · F10", ButtonStyle::Glass, Icon::Record);
-    // Native tests (beta): our own RAM / CPU / disk / GPU / battery tests, in their
-    // own process. Automatic = everything by itself; manual = one window per test.
-    add(IDC_NATIVE_TESTS, L"Nativos auto", L"Beta · tudo sozinho, 5 min", ButtonStyle::Glass,
-        Icon::Chip);
-    add(IDC_NATIVE_MANUAL, L"Nativos manual", L"Beta · uma janela por teste", ButtonStyle::Glass,
-        Icon::Grid);
-    add(IDC_NATIVE_TOGGLE, L"Usar os testes nativos após atualizar", L"", ButtonStyle::Glass,
-        Icon::None, true);
+    add(IDC_RECORD_MACRO, L"Gravar macro", L"MacroHelper · F10 para parar", ButtonStyle::Glass,
+        Icon::Record);
     add(IDC_REOPEN_TOGGLE, L"Reabrir após reinício", L"", ButtonStyle::Glass, Icon::None, true);
     add(IDC_RETRY, L"Tentar novamente", L"", ButtonStyle::Primary, Icon::Retry);
     add(IDC_GUIDE, L"Guia", L"", ButtonStyle::Ghost, Icon::Info);
@@ -865,7 +794,7 @@ static float verticalStretch(int available, int natural) {
 
 void App::layoutHome(int top, int bottom) {
     const int margin = px(26.0f);
-    const float v = verticalStretch(bottom - top, px(384.0f + 14.0f + 46.0f));
+    const float v = verticalStretch(bottom - top, px(322.0f + 14.0f + 46.0f));
     const auto vpx = [&](float du) { return static_cast<int>(std::lround(du * scale_ * v)); };
 
     const int headerH = px(46.0f);  // card caption strip (not stretched)
@@ -874,7 +803,7 @@ void App::layoutHome(int top, int bottom) {
     const int bigH = vpx(64.0f);
     const int midH = vpx(56.0f);
     const int smallH = vpx(50.0f);
-    const int cardH = headerH + bigH + midH + smallH * 3 + rowGap * 4 + pad;
+    const int cardH = headerH + bigH + midH + smallH * 2 + rowGap * 3 + pad;
     const int hintGap = vpx(14.0f);
     const int hintH = vpx(46.0f);
     const int blockH = cardH + hintGap + hintH;
@@ -899,8 +828,6 @@ void App::layoutHome(int top, int bottom) {
         place(IDC_CONFIGURE_UPDATES, x, y, w, smallH);
         y += smallH + rowGap;
         place(IDC_STRESS_TOGGLE, x, y, w, smallH);
-        y += smallH + rowGap;
-        place(IDC_NATIVE_TOGGLE, x, y, w, smallH);
     }
     {
         const int x = cardRight_.left + pad;
@@ -912,9 +839,6 @@ void App::layoutHome(int top, int bottom) {
         place(IDC_OPEN_TOOLS, x, y, half, midH);
         place(IDC_MONITOR, x + half + colGap, y, w - half - colGap, midH);
         y += midH + rowGap;
-        place(IDC_NATIVE_TESTS, x, y, half, smallH);
-        place(IDC_NATIVE_MANUAL, x + half + colGap, y, w - half - colGap, smallH);
-        y += smallH + rowGap;
         place(IDC_RECORD_MACRO, x, y, w, smallH);
         y += smallH + rowGap;
         chipsRect_ = RECT{x, y, x + w, y + smallH};
@@ -955,7 +879,7 @@ void App::layoutDone(int top, int bottom) {
     const int gap = px(12.0f);
     int y = top;
 
-    heroRect_ = RECT{margin, y, clientW_ - margin, y + px(104.0f)};
+    heroRect_ = RECT{margin, y, clientW_ - margin, y + px(112.0f)};
     y = heroRect_.bottom + gap;
 
     if (showDoneStats_) {
@@ -974,17 +898,10 @@ void App::layoutDone(int top, int bottom) {
     const int actionsY = bottom - actionsH;
     const int fullW = clientW_ - margin * 2;
     if (doneSuccess_) {
-        // Five actions; the widths follow the length of the labels.
-        const int ids[5] = {IDC_OPEN_TOOLS, IDC_RUN_TESTS, IDC_NATIVE_TESTS, IDC_NATIVE_MANUAL, IDC_MONITOR};
-        const float weights[5] = {1.12f, 1.17f, 0.92f, 0.98f, 0.81f};
-        const int smallGap = px(10.0f);
-        const float unit = static_cast<float>(fullW - smallGap * 4) / 5.0f;
-        int x = margin;
-        for (int i = 0; i < 5; ++i) {
-            const int w = i == 4 ? margin + fullW - x : static_cast<int>(std::lround(unit * weights[i]));
-            place(ids[i], x, actionsY, w, actionsH);
-            x += w + smallGap;
-        }
+        const int w = (fullW - gap * 2) / 3;
+        place(IDC_OPEN_TOOLS, margin, actionsY, w, actionsH);
+        place(IDC_RUN_TESTS, margin + w + gap, actionsY, w, actionsH);
+        place(IDC_MONITOR, margin + (w + gap) * 2, actionsY, fullW - (w + gap) * 2, actionsH);
         const Widget* close = widget(IDC_CLOSE);
         if (close != nullptr) {
             place(IDC_REOPEN_TOGGLE, margin, close->rc.top, px(290.0f),
@@ -1155,21 +1072,38 @@ void App::showFinishedScreen(bool success, const std::wstring& detail) {
     KillTimer(hwnd_, kRetryTimerId);
 
     doneTitle_ = success ? L"Concluído — este PC está pronto" : L"Interrompido — ocorreu um erro";
-    showDoneStats_ = !(updateMode_ == UpdateMode::DriversOnly && success);
+    showDoneStats_ = true;
+    {
+        const long long start = sessionStartUnix_;
+        doneSeconds_ = start > 0 ? unixNow() - start : 0;
+    }
 
     std::wstring summary;
-    if (updateMode_ == UpdateMode::DriversOnly && success) {
-        doneSubtitle_ = L"Modo só drivers — o Windows Update não foi executado. Resolução e "
-                        L"instaladores gráficos preparados no Ambiente de Trabalho.";
-        if (!postSummary_.empty()) {
-            summary += L"Configuração:\r\n" + postSummary_ + L"\r\n";
-        }
-    } else {
+    {
         if (success) {
-            doneSubtitle_ = uiStats_.failed > 0
-                                ? L"As atualizações disponíveis foram processadas — algumas "
-                                  L"falharam (ver contadores)."
-                                : L"Todas as atualizações Windows disponíveis foram instaladas.";
+            if (uiStats_.failed > 0) {
+                doneSubtitle_ = L"As atualizações disponíveis foram processadas — algumas falharam "
+                                L"(ver contadores).";
+            } else if (updateMode_ == UpdateMode::DriversOnly) {
+                doneSubtitle_ = L"Todos os drivers disponíveis foram instalados — nenhuma "
+                                L"atualização do Windows foi feita.";
+            } else if (updateMode_ == UpdateMode::NoDrivers) {
+                doneSubtitle_ = L"Todas as atualizações do Windows foram instaladas — nenhum "
+                                L"driver foi instalado.";
+            } else {
+                doneSubtitle_ = L"Todas as atualizações disponíveis foram instaladas.";
+            }
+            const int done = uiStats_.installed;
+            const wchar_t* noun = updateMode_ == UpdateMode::DriversOnly
+                                      ? (done == 1 ? L" driver instalado" : L" drivers instalados")
+                                      : (done == 1 ? L" atualização instalada"
+                                                   : L" atualizações instaladas");
+            summary += std::to_wstring(done) + noun + L" com sucesso em " +
+                       formatDuration(doneSeconds_) +
+                       (runNumber_ > 1 ? L" (" + std::to_wstring(runNumber_ - 1) +
+                                             (runNumber_ - 1 == 1 ? L" reinício)" : L" reinícios)")
+                                       : std::wstring()) +
+                       L".\r\n\r\n";
         } else {
             const std::wstring headline =
                 firstLine(detail.empty() ? L"Ocorreu um erro durante o processo de atualização."
@@ -1195,8 +1129,9 @@ void App::showFinishedScreen(bool success, const std::wstring& detail) {
         }
 
         if (updateWithoutDrivers_) {
-            summary += L"O Windows Update foi configurado para não instalar drivers de hardware "
-                       L"nesta execução.\r\n\r\n";
+            summary += L"O Windows Update fica bloqueado para drivers neste PC (política "
+                       L"ExcludeWUDriversInQualityUpdate). \"Atualizar tudo\" ou \"Só drivers\" "
+                       L"voltam a permitir.\r\n\r\n";
         }
     }
 
@@ -1232,11 +1167,7 @@ void App::showFinishedScreen(bool success, const std::wstring& detail) {
     // "After update: run stress tests" — kick off the bench once the update ends.
     if (success && autoStressAfterUpdate_ && !autoStressStarted_) {
         autoStressStarted_ = true;
-        if (nativeAfterUpdate_) {
-            launchNativeTests(true);
-        } else {
-            runStressTests();
-        }
+        runStressTests();
     }
 }
 
@@ -1530,7 +1461,7 @@ void App::beginUpdate(UpdateMode mode) {
 
     if (mode == UpdateMode::DriversOnly) {
         lastPhase_ = L"A preparar drivers";
-        lastCurrent_ = L"A copiar o instalador gráfico (sem Windows Update)...";
+        lastCurrent_ = L"A procurar drivers para todos os dispositivos (sem atualizações do Windows)...";
     } else {
         lastPhase_ = L"A iniciar";
         lastCurrent_ = L"A preparar o Win Auto Updater...";
@@ -1570,6 +1501,27 @@ void App::runPostUpdateTasks() {
         const Drivers::Result lenovo = Drivers::copyLenovoSystemUpdate();
         logger_.log(L"Lenovo: " + lenovo.message);
         postSummary_ += L"Lenovo: " + lenovo.message + L"\r\n";
+    }
+
+    // Settings → Windows Update only learns about a check when Windows' own
+    // orchestrator runs one; without this it keeps saying the PC was last
+    // checked months ago even though everything is installed.
+    if (updateMode_ == UpdateMode::DriversOnly) {
+        // A scan there would let Windows queue its own (non-driver) updates.
+        logger_.log(L"Painel do Windows Update: não atualizado no modo só drivers.");
+        postSummary_ += L"Painel do Windows Update: não foi tocado (modo só drivers — uma "
+                        L"verificação do Windows ia começar a instalar atualizações do Windows).\r\n";
+    } else {
+        logger_.status(L"A atualizar o painel do Windows Update...");
+        postText(hwnd_, WM_APP_CURRENT, L"A atualizar o painel Definições → Windows Update...");
+        std::wstring detail;
+        const bool ok = UpdateEngine::refreshSettingsPage(&detail);
+        logger_.log(L"Painel do Windows Update: " + detail);
+        postSummary_ += ok ? L"Painel do Windows Update: verificação pedida ao Windows — "
+                             L"Definições → Windows Update passa a mostrar a verificação de hoje.\r\n"
+                           : L"Painel do Windows Update: o Windows recusou a verificação (ver "
+                             L"updater.log); abre Definições → Windows Update e clica em "
+                             L"\"Procurar atualizações\".\r\n";
     }
 }
 
@@ -1706,30 +1658,6 @@ void App::launchMonitorTools() {
     applyHint(summary);
 }
 
-// Native tests (beta): they live in native_tests/ and run as a second process of
-// this same executable, so nothing they do (a GPU driver reset, most of the RAM
-// under test) can disturb the updater or the macro workflow.
-//   automatic — every test at once, by itself, five minutes on the graphics clock
-//   manual    — one window per test, started by hand
-void App::launchNativeTests(bool automatic) {
-    std::wstring error;
-    if (!launchDetached(currentExecutable(), automatic ? L"--native-tests --auto" : L"--native-tests --manual",
-                        &error)) {
-        MessageBoxW(hwnd_, (L"Não foi possível abrir os testes nativos.\r\n\r\n" + error).c_str(),
-                    kAppTitle, MB_OK | MB_ICONWARNING);
-        return;
-    }
-    if (automatic) {
-        appendLog(L"Testes nativos automáticos (beta) iniciados.");
-        applyHint(L"Testes nativos automáticos a correr — RAM, CPU, disco, gráfica e bateria; o veredicto "
-                  L"aparece no fim.");
-    } else {
-        appendLog(L"Testes nativos manuais (beta) abertos.");
-        applyHint(L"Testes nativos manuais abertos — uma janela por teste, com a barra de monitorização à "
-                  L"esquerda.");
-    }
-}
-
 void App::toggleRecording() {
     if (stressRunning_ || dumping_) {
         return;
@@ -1826,25 +1754,10 @@ void App::finishRecording() {
 void App::worker() {
     logger_.log(L"Worker do Win Auto Updater iniciado.");
 
-    if (updateMode_ == UpdateMode::DriversOnly) {
-        logger_.status(L"Modo só drivers");
-        postText(hwnd_, WM_APP_CURRENT, L"A preparar resolução e instaladores gráficos...");
-        logger_.log(L"Modo: atualizar só drivers (sem Windows Update).");
-        runPostUpdateTasks();
-        cleanupDone_ = true;
-        {
-            StateManager stateManager;
-            stateManager.remove();
-        }
-        logSummary(L"Success (drivers only)");
-        PostMessageW(hwnd_, WM_APP_DONE, 0, 0);
-        return;
-    }
-
     logger_.status(L"A verificar a ligação à Internet...");
     postText(hwnd_, WM_APP_CURRENT, L"À espera de ligação de rede...");
 
-    if (updateWithoutDrivers_) {
+    if (updateMode_ == UpdateMode::NoDrivers) {
         std::wstring policyDetail;
         if (DriverPolicy::excludeDriversFromWindowsUpdate(&policyDetail)) {
             logger_.log(L"Política de drivers: " + policyDetail);
@@ -1852,9 +1765,18 @@ void App::worker() {
         } else {
             logger_.log(L"Aviso de política de drivers: " + policyDetail);
         }
+        logger_.log(L"Modo: só Windows — a pesquisa pede apenas atualizações de software "
+                    L"(Type='Software'), nunca drivers.");
     } else {
-        logger_.log(L"Os drivers de hardware podem ser atualizados pelo Windows Update.");
-        if (!excludedTitles_.empty()) {
+        // A previous "Só Windows" run on this PC may have left Windows Update
+        // blocked from drivers; both of these modes need them back.
+        std::wstring policyDetail;
+        DriverPolicy::includeDriversInWindowsUpdate(&policyDetail);
+        logger_.log(L"Política de drivers: " + policyDetail);
+        if (updateMode_ == UpdateMode::DriversOnly) {
+            logger_.log(L"Modo: só drivers — a pesquisa pede apenas drivers (Type='Driver'), "
+                        L"nunca atualizações do Windows.");
+        } else if (!excludedTitles_.empty()) {
             logger_.log(L"Filtro updates: " + std::to_wstring(excludedTitles_.size()) +
                         L" atualização(ões) bloqueada(s) em helpers\\update_filter.txt.");
         }
@@ -1889,6 +1811,29 @@ void App::worker() {
 
     runNumber_ = savedState.rebootCount + 1;
     executionType_ = isContinuation ? L"Resume after reboot" : L"Fresh start";
+
+    priorStats_ = UpdateStats{};
+    sessionStartUnix_ = unixNow();
+    if (isContinuation) {
+        priorStats_.found = savedState.found;
+        priorStats_.downloaded = savedState.downloaded;
+        priorStats_.installed = savedState.installed;
+        priorStats_.skipped = savedState.skipped;
+        priorStats_.failed = savedState.failed;
+        priorStats_.avUpdated = savedState.avUpdated;
+        priorStats_.avFailed = savedState.avFailed;
+        priorStats_.finished = priorStats_.installed + priorStats_.skipped + priorStats_.failed;
+        if (savedState.startedAt > 0) {
+            sessionStartUnix_ = savedState.startedAt;
+        }
+    }
+    stats_ = priorStats_;
+    {
+        auto* copy = new UpdateStats(priorStats_);
+        if (!PostMessageW(hwnd_, WM_APP_STATS, 0, reinterpret_cast<LPARAM>(copy))) {
+            delete copy;
+        }
+    }
 
     if (isContinuation) {
         logger_.log(L"Resuming after reboot (reboot #" + std::to_wstring(savedState.rebootCount) +
@@ -1963,8 +1908,18 @@ void App::worker() {
     });
 
     engine.setStatsCallback([this](const UpdateStats& snapshot) {
-        stats_ = snapshot;
-        auto* copy = new UpdateStats(snapshot);
+        // Counters of the whole session: this run plus the runs before the reboots.
+        UpdateStats total = snapshot;
+        total.found += priorStats_.found;
+        total.downloaded += priorStats_.downloaded;
+        total.installed += priorStats_.installed;
+        total.skipped += priorStats_.skipped;
+        total.failed += priorStats_.failed;
+        total.finished += priorStats_.finished;
+        total.avUpdated += priorStats_.avUpdated;
+        total.avFailed += priorStats_.avFailed;
+        stats_ = total;
+        auto* copy = new UpdateStats(total);
         if (!PostMessageW(hwnd_, WM_APP_STATS, 0, reinterpret_cast<LPARAM>(copy))) {
             delete copy;
         }
@@ -1972,6 +1927,16 @@ void App::worker() {
 
     if (updateMode_ == UpdateMode::Full && !excludedTitles_.empty()) {
         engine.setExcludedTitles(excludedTitles_);
+    }
+    if (updateMode_ == UpdateMode::NoDrivers) {
+        engine.setScope(UpdateEngine::Scope::SoftwareOnly);
+    } else if (updateMode_ == UpdateMode::DriversOnly) {
+        engine.setScope(UpdateEngine::Scope::DriversOnly);
+        // Make sure every device is enumerated before asking for its driver.
+        postText(hwnd_, WM_APP_CURRENT, L"A detetar todos os dispositivos do computador...");
+        std::wstring scanDetail;
+        UpdateEngine::rescanDevices(&scanDetail);
+        logger_.log(L"Dispositivos: " + scanDetail);
     }
 
     int consecutiveFailures = 0;
@@ -2036,6 +2001,14 @@ void App::worker() {
             state.rebootCount = newRebootCount;
             state.withoutDrivers = updateWithoutDrivers_;
             state.updateMode = static_cast<int>(updateMode_);
+            state.startedAt = sessionStartUnix_;
+            state.found = stats_.found;
+            state.downloaded = stats_.downloaded;
+            state.installed = stats_.installed;
+            state.skipped = stats_.skipped;
+            state.failed = stats_.failed;
+            state.avUpdated = stats_.avUpdated;
+            state.avFailed = stats_.avFailed;
             stateManager.save(state);
             if (updateMode_ == UpdateMode::Full) {
                 saveExcludedTitles();
@@ -2316,21 +2289,16 @@ void App::drawHome(Canvas& canvas, const RECT& clip) {
             return;
         }
         const RectF r = ui::toRectF(rc);
-        canvas.glass(r, 20.0f);
+        canvas.glass(r, 8.0f);
         const float pad = canvas.s(20.0f);
-        const float dotSize = canvas.s(7.0f);
-        const float captionY = r.Y + canvas.s(18.0f);
-        Gdiplus::SolidBrush brush(accent);
-        canvas.g().FillEllipse(&brush, r.X + pad, captionY + (canvas.s(16.0f) - dotSize) / 2.0f,
-                               dotSize, dotSize);
-        canvas.text(ui::spaced(caption),
-                    RectF(r.X + pad + dotSize + canvas.s(9.0f), captionY,
-                          r.Width - pad * 2.0f - dotSize, canvas.s(16.0f)),
-                    10.0f, Weight::Semibold, ui::withAlpha(accent, 235),
+        const float captionY = r.Y + canvas.s(14.0f);
+        canvas.text(caption, RectF(r.X + pad, captionY, r.Width - pad * 2.0f, canvas.s(20.0f)),
+                    13.5f, Weight::Semibold, ui::color::text(),
                     ui::kLeft | ui::kVCenter | ui::kEllipsis);
+        (void)accent;
     };
-    card(cardLeft_, L"Atualizações", ui::color::cyan());
-    card(cardRight_, L"Bancada de testes", ui::color::violet());
+    card(cardLeft_, L"Atualizações", ui::color::accent());
+    card(cardRight_, L"Bancada de testes", ui::color::accent());
 
     // Presence of the bench pieces under helpers\ — tells at a glance whether
     // the pen was copied completely and a macro exists.
@@ -2347,8 +2315,8 @@ void App::drawHome(Canvas& canvas, const RECT& clip) {
         const float w = (area.Width - gap * 2.0f) / 3.0f;
         for (int i = 0; i < 3; ++i) {
             const RectF r(area.X + (w + gap) * static_cast<float>(i), area.Y, w, area.Height);
-            canvas.fillRound(r, 12.0f, Color(12, 255, 255, 255));
-            canvas.strokeRound(r, 12.0f, Color(30, 255, 255, 255));
+            canvas.fillRound(r, 6.0f, Color(8, 255, 255, 255));
+            canvas.strokeRound(r, 6.0f, Color(20, 255, 255, 255));
             const Color state = chips[i].ok ? ui::color::green() : ui::color::red();
             const float iconSize = canvas.s(12.0f);
             const float chipPad = canvas.s(10.0f);
@@ -2366,12 +2334,12 @@ void App::drawHome(Canvas& canvas, const RECT& clip) {
 
     if (!isEmptyRect(hintRect_) && intersects(clip, hintRect_)) {
         const RectF r = ui::toRectF(hintRect_);
-        canvas.glass(r, 14.0f, 0.72f);
+        canvas.glass(r, 8.0f, 0.8f);
         const float iconSize = canvas.s(16.0f);
         canvas.icon(ui::Icon::Info,
                     RectF(r.X + canvas.s(16.0f), r.Y + (r.Height - iconSize) / 2.0f, iconSize,
                           iconSize),
-                    ui::color::cyan());
+                    ui::color::accent());
         const float tx = r.X + canvas.s(16.0f) + iconSize + canvas.s(12.0f);
         canvas.text(lastCurrent_,
                     RectF(tx, r.Y + canvas.s(5.0f), r.GetRight() - canvas.s(16.0f) - tx,
@@ -2391,20 +2359,19 @@ void App::drawStats(Canvas& canvas, const RECT& clip) {
         Color color;
     };
     const StatDef defs[6] = {
-        {L"ENCONTRADAS", uiStats_.found, ui::color::text()},
-        {L"TRANSFERIDAS", uiStats_.downloaded, ui::color::cyan()},
-        {L"INSTALADAS", uiStats_.installed, ui::color::green()},
-        {L"CONCLUÍDAS", uiStats_.finished, ui::color::text()},
-        {L"IGNORADAS", uiStats_.skipped, ui::color::amber()},
-        {L"FALHADAS", uiStats_.failed, ui::color::red()},
+        {L"Encontradas", uiStats_.found, ui::color::text()},
+        {L"Transferidas", uiStats_.downloaded, ui::color::text()},
+        {L"Instaladas", uiStats_.installed, ui::color::green()},
+        {L"Concluídas", uiStats_.finished, ui::color::text()},
+        {L"Ignoradas", uiStats_.skipped, ui::color::amber()},
+        {L"Falhadas", uiStats_.failed, ui::color::red()},
     };
     const RectF area = ui::toRectF(statsRect_);
     const float gap = canvas.s(12.0f);
     const float w = (area.Width - gap * 5.0f) / 6.0f;
     for (int i = 0; i < 6; ++i) {
         const RectF chip(area.X + (w + gap) * static_cast<float>(i), area.Y, w, area.Height);
-        const Color valueColor =
-            defs[i].value == 0 && i != 0 ? ui::withAlpha(defs[i].color, 150) : defs[i].color;
+        const Color valueColor = defs[i].value == 0 && i != 0 ? ui::color::dim() : defs[i].color;
         canvas.statChip(chip, defs[i].caption, defs[i].value, valueColor);
     }
 }
@@ -2415,7 +2382,7 @@ void App::drawWorking(Canvas& canvas, const RECT& clip) {
 
     if (!isEmptyRect(heroRect_) && intersects(clip, inflated(heroRect_, px(12.0f)))) {
         const RectF hero = ui::toRectF(heroRect_);
-        canvas.glass(hero, 22.0f);
+        canvas.glass(hero, 8.0f);
 
         // Progress ring.
         const RectF ring = ui::toRectF(ringRect_);
@@ -2427,25 +2394,25 @@ void App::drawWorking(Canvas& canvas, const RECT& clip) {
         canvas.ring(cx, cy, radius, 9.0f,
                     determinate ? static_cast<float>(lastPercent_) / 100.0f : -1.0f, phase);
 
-        const wchar_t* ringCaption = L"A PREPARAR";
+        const wchar_t* ringCaption = L"A preparar";
         switch (ringPhase_) {
             case RingPhase::Preparing:
-                ringCaption = L"A PREPARAR";
+                ringCaption = L"A preparar";
                 break;
             case RingPhase::Searching:
-                ringCaption = L"A PROCURAR";
+                ringCaption = L"A procurar";
                 break;
             case RingPhase::Downloading:
-                ringCaption = L"TRANSFERIR";
+                ringCaption = L"A transferir";
                 break;
             case RingPhase::Installing:
-                ringCaption = L"INSTALAR";
+                ringCaption = L"A instalar";
                 break;
             case RingPhase::Checking:
-                ringCaption = L"A VERIFICAR";
+                ringCaption = L"A verificar";
                 break;
             case RingPhase::Rebooting:
-                ringCaption = L"REINÍCIO";
+                ringCaption = L"Reinício";
                 break;
         }
         const bool countdown = ringPhase_ == RingPhase::Rebooting && rebootCountdown_ > 0;
@@ -2455,25 +2422,24 @@ void App::drawWorking(Canvas& canvas, const RECT& clip) {
             canvas.text(big, RectF(ring.X, cy - canvas.s(24.0f), ring.Width, canvas.s(34.0f)),
                         27.0f, Weight::Semibold, ui::color::text(), ui::kCenter | ui::kVCenter);
             canvas.text(ringCaption,
-                        RectF(ring.X, cy + canvas.s(10.0f), ring.Width, canvas.s(15.0f)), 8.5f,
-                        Weight::Semibold, ui::color::muted(), ui::kCenter | ui::kVCenter);
+                        RectF(ring.X, cy + canvas.s(10.0f), ring.Width, canvas.s(16.0f)), 10.5f,
+                        Weight::Regular, ui::color::muted(), ui::kCenter | ui::kVCenter);
         } else {
             canvas.text(ringCaption, RectF(ring.X, cy - canvas.s(9.0f), ring.Width, canvas.s(18.0f)),
-                        9.5f, Weight::Semibold, ui::color::muted(), ui::kCenter | ui::kVCenter);
+                        11.5f, Weight::Regular, ui::color::muted(), ui::kCenter | ui::kVCenter);
         }
 
         // Status text beside the ring.
         const float tx = ring.GetRight() + canvas.s(30.0f);
         const float tw = hero.GetRight() - canvas.s(26.0f) - tx;
         const wchar_t* modeLabel = updateMode_ == UpdateMode::NoDrivers
-                                       ? L"Windows sem drivers"
+                                       ? L"Só Windows (sem drivers)"
                                        : (updateMode_ == UpdateMode::DriversOnly
-                                              ? L"Só drivers"
-                                              : L"Windows + drivers");
-        canvas.text(ui::spaced(L"Estado") + L"   ·   " + ui::spaced(modeLabel),
-                    RectF(tx, hero.Y + canvas.s(24.0f), tw, canvas.s(16.0f)), 9.5f,
-                    Weight::Semibold, ui::withAlpha(ui::color::cyan(), 225),
-                    ui::kLeft | ui::kVCenter | ui::kEllipsis);
+                                              ? L"Só drivers (sem atualizações do Windows)"
+                                              : L"Windows + drivers + antivírus");
+        canvas.text(std::wstring(L"Modo: ") + modeLabel,
+                    RectF(tx, hero.Y + canvas.s(24.0f), tw, canvas.s(18.0f)), 12.0f,
+                    Weight::Semibold, ui::color::accent(), ui::kLeft | ui::kVCenter | ui::kEllipsis);
         canvas.text(lastPhase_, RectF(tx, hero.Y + canvas.s(44.0f), tw, canvas.s(34.0f)), 23.0f,
                     Weight::Semibold, ui::color::text(), ui::kLeft | ui::kVCenter | ui::kEllipsis);
         // Wrapped; takes whatever height the card leaves above the meta line.
@@ -2483,7 +2449,12 @@ void App::drawWorking(Canvas& canvas, const RECT& clip) {
         canvas.text(lastCurrent_, RectF(tx, currentY, tw, currentH), 13.5f, Weight::Regular,
                     ui::color::muted(), ui::kLeft | ui::kTop | ui::kWrap | ui::kEllipsis);
 
-        std::wstring meta = L"Tempo decorrido  " + formatElapsed(nowMs() - workStartMs_);
+        // Whole session, including the time spent in reboots.
+        const long long sessionStart = sessionStartUnix_;
+        const unsigned long long elapsedMs =
+            sessionStart > 0 ? static_cast<unsigned long long>(std::max(0LL, unixNow() - sessionStart)) * 1000ULL
+                             : nowMs() - workStartMs_;
+        std::wstring meta = L"Tempo decorrido  " + formatElapsed(elapsedMs);
         if (runNumber_ > 1) {
             meta += L"     ·     Execução #" + std::to_wstring(runNumber_);
         }
@@ -2499,17 +2470,11 @@ void App::drawWorking(Canvas& canvas, const RECT& clip) {
     // The only "log" on screen: a tiny block with the last few actions.
     if (!isEmptyRect(activityRect_) && intersects(clip, activityRect_)) {
         const RectF r = ui::toRectF(activityRect_);
-        canvas.glass(r, 16.0f, 0.78f);
+        canvas.glass(r, 8.0f);
         const float pad = canvas.s(18.0f);
-        const float dot = canvas.s(7.0f);
-        const float wave = 0.5f + 0.5f * std::sin(phase * 6.2831853f);
-        Gdiplus::SolidBrush dotBrush(
-            ui::withAlpha(ui::color::cyan(), 110 + static_cast<int>(145.0f * wave)));
-        canvas.g().FillEllipse(&dotBrush, r.X + pad, r.Y + canvas.s(15.0f), dot, dot);
-        canvas.text(ui::spaced(L"Atividade"),
-                    RectF(r.X + pad + dot + canvas.s(9.0f), r.Y + canvas.s(10.0f),
-                          r.Width - pad * 2.0f, canvas.s(17.0f)),
-                    9.5f, Weight::Semibold, ui::color::dim(), ui::kLeft | ui::kVCenter);
+        canvas.text(L"Atividade",
+                    RectF(r.X + pad, r.Y + canvas.s(9.0f), r.Width - pad * 2.0f, canvas.s(19.0f)),
+                    12.0f, Weight::Semibold, ui::color::muted(), ui::kLeft | ui::kVCenter);
 
         const float lineH = canvas.s(19.0f);
         const float firstY = r.Y + canvas.s(33.0f);
@@ -2566,7 +2531,7 @@ void App::drawDone(Canvas& canvas, const RECT& clip) {
 
     if (!isEmptyRect(heroRect_) && intersects(clip, inflated(heroRect_, px(12.0f)))) {
         const RectF hero = ui::toRectF(heroRect_);
-        canvas.glass(hero, 22.0f);
+        canvas.glass(hero, 8.0f);
 
         Color accent = doneSuccess_ ? ui::color::green() : ui::color::red();
         ui::Icon icon = doneSuccess_ ? ui::Icon::Check : ui::Icon::Cross;
@@ -2582,9 +2547,8 @@ void App::drawDone(Canvas& canvas, const RECT& clip) {
         const float cx = hero.X + canvas.s(24.0f);
         const float cy = hero.Y + (hero.Height - d) / 2.0f;
         const RectF circle(cx, cy, d, d);
-        canvas.glow(circle, 28.0f, ui::withAlpha(accent, 120), 9.0f);
-        canvas.fillRound(circle, 28.0f, ui::withAlpha(accent, 46));
-        canvas.strokeRound(circle, 28.0f, ui::withAlpha(accent, 220), 1.5f);
+        canvas.fillRound(circle, 28.0f, ui::withAlpha(accent, 34));
+        canvas.strokeRound(circle, 28.0f, ui::withAlpha(accent, 200), 1.5f);
         if (uninstallState_ == 1) {
             canvas.ring(cx + d / 2.0f, cy + d / 2.0f, d / 2.0f - canvas.s(3.0f), 3.0f, -1.0f, phase);
         }
@@ -2593,11 +2557,42 @@ void App::drawDone(Canvas& canvas, const RECT& clip) {
                                 iconSize),
                     accent);
 
+        // Session counter on the right: what was installed and how long the
+        // whole session took (reboots included).
+        float metricsLeft = hero.GetRight();
+        if (uninstallState_ == 0) {
+            const float colW = canvas.s(150.0f);
+            const float right = hero.GetRight() - canvas.s(24.0f);
+            const float valueY = hero.Y + canvas.s(22.0f);
+            const auto metric = [&](float x, const std::wstring& value, const std::wstring& caption,
+                                    Color valueColor) {
+                canvas.text(value, RectF(x, valueY, colW, canvas.s(36.0f)),
+                            canvas.fitSize(value, 26.0f, 15.0f, Weight::Semibold, colW),
+                            Weight::Semibold, valueColor, ui::kRight | ui::kVCenter);
+                canvas.text(caption, RectF(x, valueY + canvas.s(38.0f), colW, canvas.s(18.0f)), 11.5f,
+                            Weight::Regular, ui::color::muted(),
+                            ui::kRight | ui::kVCenter | ui::kEllipsis);
+            };
+            const int done = uiStats_.installed;
+            const bool drivers = updateMode_ == UpdateMode::DriversOnly;
+            metric(right - colW, formatDuration(doneSeconds_), L"tempo total", ui::color::text());
+            metric(right - colW * 2.0f - canvas.s(28.0f), std::to_wstring(done),
+                   drivers ? (done == 1 ? L"driver instalado" : L"drivers instalados")
+                           : (done == 1 ? L"instalada com sucesso" : L"instaladas com sucesso"),
+                   done > 0 ? ui::color::green() : ui::color::text());
+            const float sepX = right - colW - canvas.s(14.0f);
+            Gdiplus::SolidBrush sep(Color(26, 255, 255, 255));
+            canvas.g().FillRectangle(&sep, sepX, hero.Y + canvas.s(24.0f), std::max(1.0f, canvas.s(1.0f)),
+                                     hero.Height - canvas.s(48.0f));
+            metricsLeft = right - colW * 2.0f - canvas.s(28.0f) - canvas.s(16.0f);
+        }
+
         const float tx = circle.GetRight() + canvas.s(20.0f);
-        const float tw = hero.GetRight() - canvas.s(24.0f) - tx;
-        canvas.text(doneTitle_, RectF(tx, hero.Y + canvas.s(18.0f), tw, canvas.s(32.0f)), 22.0f,
-                    Weight::Semibold, ui::color::text(), ui::kLeft | ui::kVCenter | ui::kEllipsis);
-        canvas.text(doneSubtitle_, RectF(tx, hero.Y + canvas.s(52.0f), tw, canvas.s(38.0f)), 13.0f,
+        const float tw = metricsLeft - canvas.s(8.0f) - tx;
+        canvas.text(doneTitle_, RectF(tx, hero.Y + canvas.s(16.0f), tw, canvas.s(32.0f)),
+                    canvas.fitSize(doneTitle_, 21.0f, 15.0f, Weight::Semibold, tw), Weight::Semibold,
+                    ui::color::text(), ui::kLeft | ui::kVCenter | ui::kEllipsis);
+        canvas.text(doneSubtitle_, RectF(tx, hero.Y + canvas.s(50.0f), tw, hero.Height - canvas.s(60.0f)), 12.5f,
                     Weight::Regular, ui::color::muted(),
                     ui::kLeft | ui::kTop | ui::kWrap | ui::kEllipsis);
     }
@@ -2606,7 +2601,7 @@ void App::drawDone(Canvas& canvas, const RECT& clip) {
 
     if (!isEmptyRect(detailRect_) && intersects(clip, detailRect_)) {
         const RectF r = ui::toRectF(detailRect_);
-        canvas.glass(r, 16.0f, 0.78f);
+        canvas.glass(r, 8.0f);
 
         const float padX = canvas.s(20.0f);
         const float padY = canvas.s(14.0f);
@@ -2659,16 +2654,11 @@ void App::drawWidgets(Canvas& canvas, const RECT& clip) {
         state.pressed = pressedId_ == w.id && hoverId_ == w.id;
         const RectF r = ui::toRectF(w.rc);
         if (w.toggle) {
-            bool on = reopenAfterRestart_;
+            const bool on = w.id == IDC_STRESS_TOGGLE ? autoStressAfterUpdate_ : reopenAfterRestart_;
             std::wstring sub;
             if (w.id == IDC_STRESS_TOGGLE) {
-                on = autoStressAfterUpdate_;
                 sub = on ? L"Ligado — a bancada corre no fim da atualização"
                          : L"Desligado — só atualiza";
-            } else if (w.id == IDC_NATIVE_TOGGLE) {
-                on = nativeAfterUpdate_;
-                sub = on ? L"Ligado — os nossos testes automáticos (5 min)"
-                         : L"Desligado — ferramentas + macro (predefinido)";
             }
             canvas.toggleRow(r, w.text, sub, on, state);
         } else {
@@ -2775,18 +2765,6 @@ void App::onCommand(int id) {
                 invalidateWidget(IDC_STRESS_TOGGLE);
             }
             break;
-        case IDC_NATIVE_TOGGLE:
-            if (choosing_) {
-                nativeAfterUpdate_ = !nativeAfterUpdate_;
-                invalidateWidget(IDC_NATIVE_TOGGLE);
-                // Remembered in stress.ini: the update restarts the PC (and this
-                // tool) several times before the tests run.
-                if (!writeIniValue(Stress::configPath(currentExecutable()), "NativeTests",
-                                   nativeAfterUpdate_ ? "1" : "0")) {
-                    appendLog(L"Não foi possível gravar NativeTests em helpers\\stress.ini.");
-                }
-            }
-            break;
         case IDC_REOPEN_TOGGLE:
             if (uiDoneMode_) {
                 reopenAfterRestart_ = !reopenAfterRestart_;
@@ -2820,12 +2798,6 @@ void App::onCommand(int id) {
             break;
         case IDC_MONITOR:
             launchMonitorTools();
-            break;
-        case IDC_NATIVE_TESTS:
-            launchNativeTests(true);
-            break;
-        case IDC_NATIVE_MANUAL:
-            launchNativeTests(false);
             break;
         case IDC_OPEN_TOOLS:
             openTestTools();
@@ -3215,7 +3187,7 @@ int App::runSnapshot(const std::filesystem::path& directory) {
         ReleaseDC(nullptr, screenDc);
     };
 
-    const int sizes[][2] = {{940, 632}, {780, 524}, {1340, 760}, {1264, 950}};
+    const int sizes[][2] = {{940, 580}, {780, 500}, {1340, 700}, {1264, 950}};
     const auto all = [&](const std::wstring& name) {
         for (const auto& size : sizes) {
             shot(name, size[0], size[1]);
@@ -3223,7 +3195,6 @@ int App::runSnapshot(const std::filesystem::path& directory) {
     };
 
     // Home
-    nativeAfterUpdate_ = true;
     lastCurrent_ = kHomeHint;
     toolsPresent_ = true;
     helperPresent_ = true;
@@ -3260,15 +3231,21 @@ int App::runSnapshot(const std::filesystem::path& directory) {
     lastPhase_ = L"A procurar atualizações";
     lastCurrent_ = L"A procurar atualizações no Windows Update...";
     animFrame_ = 13;
-    shot(L"3_searching", 940, 632);
+    shot(L"3_searching", 940, 580);
 
     // Done — success with stress log
     uiDoneMode_ = true;
     doneSuccess_ = true;
     showDoneStats_ = true;
     doneTitle_ = L"Concluído — este PC está pronto";
-    doneSubtitle_ = L"Todas as atualizações Windows disponíveis foram instaladas.";
-    doneSummary_ = L"Antivírus: Microsoft Defender atualizado.\r\n\r\n"
+    doneSubtitle_ = L"Todas as atualizações disponíveis foram instaladas.";
+    doneSeconds_ = 4380;
+    uiStats_.found = 26;
+    uiStats_.downloaded = 23;
+    uiStats_.installed = 23;
+    uiStats_.finished = 24;
+    doneSummary_ = L"23 atualizações instaladas com sucesso em 1 h 13 min (2 reinícios).\r\n\r\n"
+                   L"Antivírus: Microsoft Defender atualizado.\r\n\r\n"
                    L"Configuração pós-atualização:\r\n"
                    L"Ecrã: Resolution set to 1920 x 1080 @ 32-bit.\r\n"
                    L"Gráficos (NVIDIA): nvidia_app.exe copiado para o Ambiente de Trabalho.\r\n\r\n"
@@ -3288,8 +3265,8 @@ int App::runSnapshot(const std::filesystem::path& directory) {
                    L"Install failed: Failed (0x80070643 — Fatal error during installation).\r\n\r\n"
                    L"A ferramenta já foi reaberta automaticamente uma vez e o erro repetiu-se.";
     uiStats_.failed = 1;
-    shot(L"5_error", 940, 632);
-    shot(L"5_error", 780, 524);
+    shot(L"5_error", 940, 580);
+    shot(L"5_error", 780, 500);
 
     releaseSurfaces();
     ui::shutdown();

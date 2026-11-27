@@ -281,7 +281,7 @@ void applyDarkFrame(HWND hwnd) {
     // Windows 11: caption / border colours matching the app background.
     COLORREF caption = color::frame();
     DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
-    COLORREF border = RGB(38, 52, 82);
+    COLORREF border = RGB(52, 56, 64);
     DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
     COLORREF captionText = RGB(234, 240, 250);
     DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &captionText, sizeof(captionText));
@@ -301,17 +301,15 @@ HBITMAP renderBackground(HDC reference, int width, int height) {
     {
         Gdiplus::Graphics g(&low);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        // Near-neutral dark base (Windows 11 "Mica"-like), one faint cool tint.
         LinearGradientBrush base(PointF(0.0f, 0.0f), PointF(0.0f, static_cast<REAL>(lh)),
-                                 Color(255, 8, 12, 24), Color(255, 13, 20, 38));
+                                 Color(255, 24, 26, 31), Color(255, 19, 20, 24));
         base.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
         g.FillRectangle(&base, 0, 0, lw, lh);
 
         const float w = static_cast<float>(lw);
         const float h = static_cast<float>(lh);
-        softBlob(g, w * 0.10f, h * 0.02f, w * 0.62f, h * 0.80f, Color(120, 37, 99, 235));
-        softBlob(g, w * 0.96f, h * 0.94f, w * 0.58f, h * 0.78f, Color(105, 124, 58, 237));
-        softBlob(g, w * 0.88f, h * 0.04f, w * 0.36f, h * 0.48f, Color(70, 34, 211, 238));
-        softBlob(g, w * 0.30f, h * 1.04f, w * 0.40f, h * 0.44f, Color(46, 14, 165, 233));
+        softBlob(g, w * 0.08f, h * 0.0f, w * 0.70f, h * 0.70f, Color(22, 96, 150, 220));
     }
 
     HDC mem = CreateCompatibleDC(reference);
@@ -394,37 +392,17 @@ void Canvas::glass(const RectF& r, float radiusDu, float strength) {
     if (r.Width <= 2.0f || r.Height <= 2.0f) {
         return;
     }
+    // Flat layered surface: a lighter fill and a hairline border, no sheen.
     const auto alpha = [strength](float base) {
         return static_cast<BYTE>(std::clamp(base * strength, 0.0f, 255.0f));
     };
-    fillRoundGradient(r, radiusDu, Color(alpha(30), 255, 255, 255), Color(alpha(13), 255, 255, 255),
-                      true);
-
-    RectF inset = r;
-    inset.Inflate(-0.5f, -0.5f);
-    GraphicsPath edge;
-    addRoundRect(edge, inset, std::max(0.0f, s(radiusDu) - 0.5f));
-    LinearGradientBrush edgeBrush(PointF(r.X, r.Y), PointF(r.GetRight(), r.GetBottom()),
-                                  Color(alpha(84), 255, 255, 255),
-                                  Color(alpha(22), 255, 255, 255));
-    edgeBrush.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
-    Pen pen(&edgeBrush, 1.0f);
-    g_.DrawPath(&pen, &edge);
+    const float radius = std::min(radiusDu, 8.0f);
+    fillRound(r, radius, Color(alpha(13), 255, 255, 255));
+    strokeRound(r, radius, Color(alpha(24), 255, 255, 255));
 }
 
-void Canvas::glow(const RectF& r, float radiusDu, Color color, float spreadDu) {
-    const int layers = 5;
-    const float spread = s(spreadDu);
-    for (int i = layers; i >= 1; --i) {
-        const float grow = spread * static_cast<float>(i) / static_cast<float>(layers);
-        RectF halo = r;
-        halo.Inflate(grow, grow);
-        const int alpha = static_cast<int>(color.GetA() * 0.34f / static_cast<float>(i));
-        GraphicsPath path;
-        addRoundRect(path, halo, s(radiusDu) + grow);
-        SolidBrush brush(withAlpha(color, alpha));
-        g_.FillPath(&brush, &path);
-    }
+void Canvas::glow(const RectF&, float, Color, float) {
+    // The flat theme has no halos; kept so callers need no special case.
 }
 
 void Canvas::text(std::wstring_view value, const RectF& r, float sizeDu, Weight weight, Color color,
@@ -604,7 +582,7 @@ void Canvas::button(const RectF& r, std::wstring_view label, std::wstring_view s
         return;
     }
     const float heightDu = r.Height / std::max(0.01f, scale_);
-    const float radius = heightDu >= 50.0f ? 14.0f : 11.0f;
+    const float radius = 6.0f;
     const bool hover = state.hover && !state.disabled;
     const bool pressed = state.pressed && !state.disabled;
 
@@ -614,36 +592,29 @@ void Canvas::button(const RectF& r, std::wstring_view label, std::wstring_view s
     switch (style) {
         case ButtonStyle::Primary:
         case ButtonStyle::Accent: {
-            const Color from = style == ButtonStyle::Primary ? color::cyan() : Color(255, 178, 148, 255);
-            const Color to = style == ButtonStyle::Primary ? color::blue() : Color(255, 112, 134, 255);
-            if (!state.disabled) {
-                glow(r, radius, withAlpha(to, hover ? 150 : 96), 9.0f);
-            }
-            fillRoundGradient(r, radius, from, to, false);
-            // Glassy top sheen.
-            RectF sheen = r;
-            sheen.Height = r.Height * 0.52f;
-            fillRoundGradient(sheen, radius, Color(hover ? 86 : 58, 255, 255, 255),
-                              Color(0, 255, 255, 255), true);
-            if (pressed) {
-                fillRound(r, radius, Color(52, 0, 0, 0));
-            }
-            strokeRound(r, radius, Color(70, 255, 255, 255));
-            textColor = color::ink();
-            subColor = Color(205, 5, 18, 33);
+            const Color base = color::accent();
+            const auto shade = [&base](int delta) {
+                const auto c = [delta](BYTE v) {
+                    return static_cast<BYTE>(std::clamp(static_cast<int>(v) + delta, 0, 255));
+                };
+                return Color(255, c(base.GetR()), c(base.GetG()), c(base.GetB()));
+            };
             if (state.disabled) {
-                fillRound(r, radius, Color(168, 12, 18, 34));
-                textColor = Color(150, 5, 18, 33);
-                subColor = Color(110, 5, 18, 33);
+                fillRound(r, radius, Color(18, 255, 255, 255));
+                textColor = withAlpha(color::text(), 90);
+                subColor = withAlpha(color::muted(), 90);
+            } else {
+                fillRound(r, radius, pressed ? shade(-28) : (hover ? shade(14) : base));
+                textColor = color::ink();
+                subColor = Color(190, 0, 0, 0);
             }
             break;
         }
         case ButtonStyle::Glass: {
-            const int fill = state.disabled ? 10 : (pressed ? 16 : (hover ? 44 : 24));
-            fillRoundGradient(r, radius, Color(static_cast<BYTE>(fill + 8), 255, 255, 255),
-                              Color(static_cast<BYTE>(fill), 255, 255, 255), true);
+            const int fill = state.disabled ? 6 : (pressed ? 9 : (hover ? 26 : 16));
+            fillRound(r, radius, Color(static_cast<BYTE>(fill), 255, 255, 255));
             strokeRound(r, radius,
-                        Color(static_cast<BYTE>(state.disabled ? 22 : (hover ? 120 : 58)), 255, 255,
+                        Color(static_cast<BYTE>(state.disabled ? 14 : (hover ? 40 : 24)), 255, 255,
                               255));
             if (state.disabled) {
                 textColor = withAlpha(color::text(), 96);
@@ -653,10 +624,10 @@ void Canvas::button(const RectF& r, std::wstring_view label, std::wstring_view s
         }
         case ButtonStyle::Ghost: {
             if (hover || pressed) {
-                fillRound(r, radius, Color(static_cast<BYTE>(pressed ? 14 : 26), 255, 255, 255));
+                fillRound(r, radius, Color(static_cast<BYTE>(pressed ? 9 : 18), 255, 255, 255));
             }
             strokeRound(r, radius,
-                        Color(static_cast<BYTE>(state.disabled ? 16 : (hover ? 84 : 36)), 255, 255,
+                        Color(static_cast<BYTE>(state.disabled ? 12 : (hover ? 40 : 22)), 255, 255,
                               255));
             textColor = state.disabled ? withAlpha(color::muted(), 96)
                                        : (hover ? color::text() : color::muted());
@@ -665,9 +636,11 @@ void Canvas::button(const RectF& r, std::wstring_view label, std::wstring_view s
         case ButtonStyle::Danger: {
             const Color red = color::red();
             fillRound(r, radius,
-                      withAlpha(red, state.disabled ? 8 : (pressed ? 22 : (hover ? 58 : 26))));
-            strokeRound(r, radius, withAlpha(red, state.disabled ? 34 : (hover ? 200 : 110)));
-            textColor = state.disabled ? withAlpha(red, 100) : Color(255, 255, 170, 170);
+                      state.disabled ? Color(6, 255, 255, 255)
+                                     : (hover ? withAlpha(red, pressed ? 30 : 40)
+                                              : Color(16, 255, 255, 255)));
+            strokeRound(r, radius, withAlpha(red, state.disabled ? 30 : (hover ? 170 : 90)));
+            textColor = state.disabled ? withAlpha(red, 100) : Color(255, 255, 160, 155);
             break;
         }
     }
@@ -712,39 +685,34 @@ void Canvas::button(const RectF& r, std::wstring_view label, std::wstring_view s
          kLeft | kVCenter | kEllipsis);
 }
 
-void Canvas::toggleSwitch(const RectF& track, bool on, bool disabled, Color onFrom, Color onTo) {
+void Canvas::toggleSwitch(const RectF& track, bool on, bool disabled, Color onFrom, Color /*onTo*/) {
+    // Windows 11 style: filled accent track with a dark knob when on, outlined
+    // track with a light knob when off.
     const float radiusDu = track.Height / std::max(0.01f, scale_) / 2.0f;
     if (on) {
-        if (!disabled) {
-            glow(track, radiusDu, withAlpha(onTo, 90), 5.0f);
-        }
-        fillRoundGradient(track, radiusDu, onFrom, onTo, false);
+        fillRound(track, radiusDu, disabled ? withAlpha(onFrom, 90) : onFrom);
     } else {
-        fillRound(track, radiusDu, Color(40, 255, 255, 255));
-        strokeRound(track, radiusDu, Color(70, 255, 255, 255));
+        strokeRound(track, radiusDu, Color(disabled ? 60 : 150, 255, 255, 255), 1.0f);
     }
-    const float knob = track.Height - s(6.0f);
-    const float knobX = on ? track.GetRight() - knob - s(3.0f) : track.X + s(3.0f);
-    SolidBrush knobBrush(on ? Color(255, 255, 255, 255) : Color(255, 176, 188, 208));
-    g_.FillEllipse(&knobBrush, knobX, track.Y + s(3.0f), knob, knob);
-    if (disabled) {
-        fillRound(track, radiusDu, Color(120, 12, 18, 34));
-    }
+    const float knob = on ? track.Height - s(8.0f) : track.Height - s(10.0f);
+    const float inset = (track.Height - knob) / 2.0f;
+    const float knobX = on ? track.GetRight() - knob - inset : track.X + inset;
+    SolidBrush knobBrush(on ? Color(255, 0, 0, 0) : Color(disabled ? 90 : 210, 255, 255, 255));
+    g_.FillEllipse(&knobBrush, knobX, track.Y + inset, knob, knob);
 }
 
 void Canvas::toggleRow(const RectF& r, std::wstring_view label, std::wstring_view sub, bool on,
                        ButtonState state) {
     const bool hover = state.hover && !state.disabled;
-    const int fill = state.disabled ? 8 : (hover ? 34 : 18);
-    fillRoundGradient(r, 12.0f, Color(static_cast<BYTE>(fill + 6), 255, 255, 255),
-                      Color(static_cast<BYTE>(fill), 255, 255, 255), true);
-    strokeRound(r, 12.0f, Color(static_cast<BYTE>(hover ? 96 : 44), 255, 255, 255));
+    const int fill = state.disabled ? 6 : (hover ? 22 : 13);
+    fillRound(r, 6.0f, Color(static_cast<BYTE>(fill), 255, 255, 255));
+    strokeRound(r, 6.0f, Color(static_cast<BYTE>(hover ? 36 : 22), 255, 255, 255));
 
-    const float trackW = s(42.0f);
-    const float trackH = s(24.0f);
+    const float trackW = s(40.0f);
+    const float trackH = s(20.0f);
     const RectF track(r.GetRight() - s(14.0f) - trackW, r.Y + (r.Height - trackH) / 2.0f, trackW,
                       trackH);
-    toggleSwitch(track, on, state.disabled, color::green(), Color(255, 45, 212, 191));
+    toggleSwitch(track, on, state.disabled, color::accent(), color::accent());
 
     const float textX = r.X + s(16.0f);
     const float textW = track.X - s(12.0f) - textX;
@@ -757,7 +725,7 @@ void Canvas::toggleRow(const RectF& r, std::wstring_view label, std::wstring_vie
         text(label, RectF(textX, blockY, textW, labelH), 13.5f, Weight::Semibold, labelColor,
              kLeft | kVCenter | kEllipsis);
         text(sub, RectF(textX, blockY + labelH, textW, subH), 11.0f, Weight::Regular,
-             on ? withAlpha(color::green(), 230) : color::muted(), kLeft | kVCenter | kEllipsis);
+             color::muted(), kLeft | kVCenter | kEllipsis);
     } else {
         text(label, RectF(textX, r.Y, textW, r.Height), 13.5f, Weight::Semibold, labelColor,
              kLeft | kVCenter | kEllipsis);
@@ -765,17 +733,17 @@ void Canvas::toggleRow(const RectF& r, std::wstring_view label, std::wstring_vie
 }
 
 void Canvas::statChip(const RectF& r, std::wstring_view caption, int value, Color valueColor) {
-    glass(r, 13.0f, 0.82f);
+    glass(r, 8.0f, 1.0f);
     const float pad = s(14.0f);
     const float heightDu = r.Height / std::max(0.01f, scale_);
-    const float captionH = s(15.0f);
-    const float top = r.Y + s(heightDu >= 68.0f ? 12.0f : 8.0f);
+    const float captionH = s(16.0f);
+    const float top = r.Y + s(heightDu >= 68.0f ? 12.0f : 9.0f);
     const float captionW = r.Width - pad * 2.0f;
     text(caption, RectF(r.X + pad, top, captionW, captionH),
-         fitSize(caption, 10.0f, 7.5f, Weight::Semibold, captionW), Weight::Semibold, color::dim(),
+         fitSize(caption, 11.0f, 8.5f, Weight::Regular, captionW), Weight::Regular, color::muted(),
          kLeft | kVCenter | kEllipsis);
     const float valueTop = top + captionH;
-    const float valueDu = std::clamp(heightDu * 0.36f, 17.0f, 28.0f);
+    const float valueDu = std::clamp(heightDu * 0.34f, 16.0f, 26.0f);
     text(std::to_wstring(value),
          RectF(r.X + pad, valueTop, r.Width - pad * 2.0f, r.GetBottom() - s(6.0f) - valueTop),
          valueDu, Weight::Semibold, valueColor, kLeft | kVCenter);
@@ -786,12 +754,8 @@ void Canvas::ring(float cx, float cy, float radius, float thicknessDu, float pro
     const float t = std::max(2.0f, s(thicknessDu));
     const RectF box(cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
 
-    Pen track(Color(30, 255, 255, 255), t);
+    Pen track(Color(28, 255, 255, 255), t);
     g_.DrawEllipse(&track, box);
-
-    LinearGradientBrush gradient(PointF(box.X, box.Y), PointF(box.GetRight(), box.GetBottom()),
-                                 color::cyan(), color::violet());
-    gradient.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
 
     float start = -90.0f;
     float sweep = 0.0f;
@@ -803,12 +767,7 @@ void Canvas::ring(float cx, float cy, float radius, float thicknessDu, float pro
         sweep = 360.0f * std::clamp(progress, 0.0f, 1.0f);
     }
     if (sweep > 0.5f) {
-        Pen halo(Color(46, 79, 140, 255), t * 2.3f);
-        halo.SetStartCap(Gdiplus::LineCapRound);
-        halo.SetEndCap(Gdiplus::LineCapRound);
-        g_.DrawArc(&halo, box, start, sweep);
-
-        Pen arc(&gradient, t);
+        Pen arc(color::accent(), t);
         arc.SetStartCap(Gdiplus::LineCapRound);
         arc.SetEndCap(Gdiplus::LineCapRound);
         g_.DrawArc(&arc, box, start, sweep);
@@ -817,7 +776,7 @@ void Canvas::ring(float cx, float cy, float radius, float thicknessDu, float pro
         // Orbiting spark: shows the app is alive even when the percentage stalls.
         const float angle = (phase * 360.0f - 90.0f) * kPi / 180.0f;
         const float dot = t * 0.34f;
-        SolidBrush spark(Color(200, 255, 255, 255));
+        SolidBrush spark(Color(150, 255, 255, 255));
         g_.FillEllipse(&spark, cx + radius * std::cos(angle) - dot,
                        cy + radius * std::sin(angle) - dot, dot * 2.0f, dot * 2.0f);
     }
@@ -825,7 +784,7 @@ void Canvas::ring(float cx, float cy, float radius, float thicknessDu, float pro
 
 void Canvas::progressBar(const RectF& r, float progress, float phase) {
     const float radiusDu = r.Height / std::max(0.01f, scale_) / 2.0f;
-    fillRound(r, radiusDu, Color(30, 255, 255, 255));
+    fillRound(r, radiusDu, Color(28, 255, 255, 255));
     RectF fill = r;
     if (progress < 0.0f) {
         fill.Width = r.Width * 0.28f;
@@ -836,13 +795,13 @@ void Canvas::progressBar(const RectF& r, float progress, float phase) {
             return;
         }
     }
-    fillRoundGradient(fill, radiusDu, color::cyan(), color::violet(), false);
+    fillRound(fill, radiusDu, color::accent());
 }
 
 void Canvas::pill(const RectF& r, std::wstring_view label, Color dot, bool pulse, float phase) {
     const float radiusDu = r.Height / std::max(0.01f, scale_) / 2.0f;
-    fillRound(r, radiusDu, Color(22, 255, 255, 255));
-    strokeRound(r, radiusDu, Color(50, 255, 255, 255));
+    fillRound(r, radiusDu, Color(14, 255, 255, 255));
+    strokeRound(r, radiusDu, Color(28, 255, 255, 255));
     const float d = s(8.0f);
     const float dx = r.X + s(12.0f);
     const float dy = r.Y + (r.Height - d) / 2.0f;
@@ -863,12 +822,7 @@ void Canvas::divider(float x1, float x2, float y) {
     if (x2 <= x1) {
         return;
     }
-    LinearGradientBrush brush(PointF(x1, y), PointF(x2, y), Color(0, 255, 255, 255),
-                              Color(0, 255, 255, 255));
-    const Color colors[3] = {Color(0, 61, 214, 245), Color(110, 120, 170, 255),
-                             Color(0, 150, 130, 255)};
-    const REAL positions[3] = {0.0f, 0.5f, 1.0f};
-    brush.SetInterpolationColors(colors, positions, 3);
+    SolidBrush brush(Color(22, 255, 255, 255));
     g_.FillRectangle(&brush, x1, y, x2 - x1, std::max(1.0f, s(1.0f)));
 }
 

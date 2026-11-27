@@ -16,7 +16,24 @@ Built with MinGW-w64 and CMake (no .NET, Python, Qt, or Electron).
 4. Searches, downloads, and installs Windows Updates (including drivers and
    Microsoft Defender updates — definitions fall back to `MpCmdRun -SignatureUpdate`)  
 5. Reboots automatically when required and continues until the system is up to date  
-6. Shows a final message, removes the scheduled task, and deletes itself
+6. Asks Windows' own update orchestrator for a scan (`UsoClient StartInteractiveScan`,
+   then `IAutomaticUpdates::DetectNow`), so **Settings → Windows Update** shows today's
+   check instead of "last checked months ago"  
+7. Shows the final screen with a session counter — updates installed successfully and
+   the total time, reboots included (both kept in `state.json` across reboots)
+
+Update modes:
+
+| Button | Windows Update search | Notes |
+|---|---|---|
+| **Atualizar tudo** | everything (`IsInstalled=0 and IsHidden=0`) | respects the update filter |
+| **Só Windows** | `Type='Software'` only — Windows, Office, .NET, Defender | also sets the `ExcludeWUDriversInQualityUpdate` policy, so Windows itself does not add drivers |
+| **Só drivers** | `Type='Driver'` only — every device, after `pnputil /scan-devices` | never installs a Windows update; the Settings page is not refreshed in this mode, because that scan would make Windows start its own updates |
+
+Every update is also checked one by one (`IUpdate::get_Type`), so a mode can never install
+the other kind. "Atualizar tudo" and "Só drivers" remove the driver-exclusion policy a
+previous "Só Windows" run may have left. In every mode the tool still sets the highest
+resolution and copies the AMD/NVIDIA (and Lenovo) installers to the Desktop at the end.
 
 If an update run fails, the tool closes and reopens itself once
 (`--wait-pid/--auto-retry/--retried`) and retries; only a second failure shows
@@ -25,7 +42,8 @@ appended to `%TEMP%\WinAutoUpdater\updater.log`.
 
 ### Interface
 
-Single GDI+ surface (`src/ui.cpp`, no child controls): dark glass theme, per-monitor
+Single GDI+ surface (`src/ui.cpp`, no child controls): flat dark theme in the style of
+Windows 11 (neutral surfaces, one accent colour), per-monitor
 DPI aware, resizable. The layout is authored at 940×580 and scaled to the window,
 and the window is fitted to the monitor work area at startup and whenever the
 display mode changes — it works from 800×600 up to 4K at any Windows scaling.
@@ -143,6 +161,12 @@ after recording). The folder `Desktop\programas de teste\` must exist on the PC.
 Buttons: **Open test tools** (launch only, MemTest on top) · **Run stress tests**
 (launch + replay macro) · **Record macro**. Details: [`py_src/README.md`](py_src/README.md).
 
+Once the tools are open, a watcher keeps **powerMAX's GPU test window** above the other
+tools for up to 90 minutes: the powerMAX window that appears after its main UI is made
+"always on top", and any FurMark / Prime95 / CrystalDiskMark / MemTest window that gets
+above it loses its own "always on top" flag. (A tool running in exclusive full screen
+cannot be covered by any window.)
+
 `stress.ini`: `MacroEngine=python` (default), `MacroFile=macro.json`, `UseMacro=1`.  
 `MacroGapMs=0` (default) lets MacroHelper pace the clicks from a quick CPU probe
 (≈0.7 s on a fast PC … 2 s on a very slow one) plus an active wait for each target
@@ -151,24 +175,13 @@ Set `MacroEngine=cpp` for the legacy in-process recorder (`macro.txt`).
 
 ---
 
-## Native tests (beta)
+## Native tests (beta, not wired to the UI)
 
 The app's own tests — RAM, CPU burner, disk benchmark with data verification, a
-Direct3D 11 GPU burner and a battery read-out — with no external tools and no macro:
-
-- **Nativos auto** runs everything at once by itself and ends with a verdict.
-- **Nativos manual** opens one small window per test, started by hand.
-- A monitor bar stays on top on the left edge of the screen (temperatures, loads, FPS,
-  test clock, errors), also over the full-screen GPU test.
-- The toggle **Usar os testes nativos após atualizar** (saved as `NativeTests=` in
-  `helpers\stress.ini`) chooses which bench runs after an update: the native tests or
-  the default tools + macro.
-
-Every test lasts five minutes on the GPU test's clock, so a PC that crawls under the
-load takes longer (up to 15 minutes). It is the same executable started as a second
-process (`SingleUpdate.exe --native-tests --auto | --manual`), and all of its code lives
-in [`native_tests/`](native_tests/README.md), so it cannot interfere with the updater or
-with the macro-driven bench above.
+Direct3D 11 GPU burner, a battery read-out and an always-on-top monitor bar — live in
+[`native_tests/`](native_tests/README.md). Until they are validated on real PCs they have
+no buttons in the updater; they are still in the executable and can be started by hand
+with `SingleUpdate.exe --native-tests --auto` or `--native-tests --manual`.
 
 ---
 

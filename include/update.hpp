@@ -59,6 +59,16 @@ public:
         std::wstring message;
     };
 
+    // Which updates a cycle searches for and installs.
+    enum class Scope {
+        All,           // Windows + drivers + antivirus
+        SoftwareOnly,  // Windows / Microsoft software only, never a driver
+        DriversOnly    // hardware drivers only, never a Windows update
+    };
+    void setScope(Scope scope) {
+        scope_ = scope;
+    }
+
     void setStatusCallback(StatusCallback callback);
     void setLogCallback(LogCallback callback);
     void setProgressCallback(ProgressCallback callback);
@@ -69,6 +79,16 @@ public:
 
     // Blocking WU search — call from a worker thread. Returns pending update titles.
     static std::vector<std::wstring> listPendingTitles(std::wstring* error = nullptr);
+
+    // Asks Windows' own update orchestrator (the one behind Settings → Windows
+    // Update) to run a scan, so the Settings page shows "last checked: today"
+    // after updates were installed through this app. Fire-and-forget: the scan
+    // itself runs in the background inside Windows. Returns what was tried.
+    static bool refreshSettingsPage(std::wstring* detail);
+
+    // "pnputil /scan-devices": re-enumerates the hardware so every device is
+    // known before Windows Update is asked for drivers. Windows 10 2004+.
+    static bool rescanDevices(std::wstring* detail);
 
     // Strip KB ids / dates so "Cumulative Update … (KB504…)" still matches next month's KB.
     static std::wstring normalizeTitle(std::wstring_view title);
@@ -92,6 +112,8 @@ private:
     StatsCallback statsCallback_;
 
     UpdateStats totals_;
+    Scope scope_ = Scope::All;
+    const wchar_t* criteria() const;
     // Attempts per antivirus update family (normalized title) — bounds retries so a
     // definition update that keeps reappearing can never loop forever.
     std::unordered_map<std::wstring, int> avAttempts_;

@@ -696,6 +696,9 @@ std::vector<HWND> otherToolsAbove(HWND window) {
 }
 
 std::atomic<unsigned> g_powerMaxWatch{0};
+// Raising only starts once the macro is over: an "always on top" window in the
+// middle of the replay covers the tools the macro still has to click.
+std::atomic<bool> g_powerMaxRaise{false};
 
 // Keeps powerMAX's GPU test window above the other test tools. FurMark's render
 // window in particular keeps coming to the front, so a single "bring to front"
@@ -703,10 +706,15 @@ std::atomic<unsigned> g_powerMaxWatch{0};
 //  - powerMAX windows already open during the first seconds are its main UI;
 //    a window that appears later is the GPU test (a title with GPU / OpenGL /
 //    3D... wins when there are several).
-//  - That window is made "always on top" (works across processes without
+//  - While the macro replays, the watcher only observes (so it still sees
+//    which window is new). When the macro has finished (allowPowerMaxRaise),
+//    that window is made "always on top" (works across processes without
 //    stealing focus) and re-raised whenever another tool gets above it.
+//  - "Abrir ferramentas" (no macro) never enables raising: the user clicks
+//    the tools by hand and the GPU window must not cover them.
 void watchPowerMaxGpuWindow() {
     const unsigned id = ++g_powerMaxWatch;
+    g_powerMaxRaise = false;
     std::thread([id] {
         const ULONGLONG started = GetTickCount64();
         constexpr ULONGLONG kBaselineMs = 6000;
@@ -749,6 +757,9 @@ void watchPowerMaxGpuWindow() {
                 }
                 gpu = best->hwnd;
             }
+            if (!g_powerMaxRaise) {
+                continue;
+            }
             const bool topmost = (GetWindowLongPtrW(gpu, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
             const std::vector<HWND> above = otherToolsAbove(gpu);
             // A tool that made itself "always on top" (FurMark's render window
@@ -766,6 +777,11 @@ void watchPowerMaxGpuWindow() {
             }
         }
     }).detach();
+}
+
+void allowPowerMaxRaise(const std::function<void(const std::wstring&)>& log) {
+    g_powerMaxRaise = true;
+    log(L"Macro finished — powerMAX's GPU test window is now kept above the other tools.");
 }
 
 }  // namespace
@@ -852,8 +868,8 @@ Result launchTools(const Config& /*config*/, const Callbacks& callbacks) {
     Sleep(400);
     launchTool(L"MemTest", {L"memtest.exe", L"MemTest\\memtest.exe"});
 
-    // From now on powerMAX's GPU test window (once started, by the macro or by
-    // hand) stays above FurMark and the other tools.
+    // Start watching powerMAX now (to tell its main UI from the GPU window that
+    // opens later); the window is only raised after the macro has finished.
     watchPowerMaxGpuWindow();
 
     // Let MemTest's window appear, then stack it on top.
@@ -941,6 +957,7 @@ Result run(const Config& config, const Callbacks& callbacks, bool playMacro) {
                     log(L"Macro replay finished with errors (exit " + std::to_wstring(exitCode) +
                         L").");
                 }
+                allowPowerMaxRaise(log);
             }
         }
     } else {
@@ -953,6 +970,7 @@ Result run(const Config& config, const Callbacks& callbacks, bool playMacro) {
                 macroFile.wstring());
             Macro::play(macro, log);
             log(L"Macro replay finished.");
+            allowPowerMaxRaise(log);
         } else {
             log(L"No macro recorded yet. The tools are open — click \"Record macro\" in the "
                 L"app, do your clicks, then press F10.");

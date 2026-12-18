@@ -103,6 +103,9 @@ enum class Icon {
     Info,
     Trash,
     Power,
+    Warning,
+    Shield,
+    Document,
 };
 
 struct ButtonState {

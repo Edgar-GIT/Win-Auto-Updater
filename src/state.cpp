@@ -150,13 +150,7 @@ StateManager::State StateManager::load(std::wstring* error) const {
         state.updateMode = state.withoutDrivers ? 1 : 0;
     }
     state.startedAt = parseInt64(content, L"\"startedAt\"");
-    state.found = parseInt(content, L"\"found\"");
-    state.downloaded = parseInt(content, L"\"downloaded\"");
-    state.installed = parseInt(content, L"\"installed\"");
-    state.skipped = parseInt(content, L"\"skipped\"");
-    state.failed = parseInt(content, L"\"failed\"");
-    state.avUpdated = parseInt(content, L"\"avUpdated\"");
-    state.avFailed = parseInt(content, L"\"avFailed\"");
+    state.wuRepaired = parseInt(content, L"\"wuRepaired\"") != 0;
 
     return state;
 }
@@ -185,13 +179,7 @@ bool StateManager::save(const State& state, std::wstring* error) const {
     file << L"    \"withoutDrivers\": " << (state.withoutDrivers ? 1 : 0) << L",\n";
     file << L"    \"updateMode\": " << state.updateMode << L",\n";
     file << L"    \"startedAt\": " << state.startedAt << L",\n";
-    file << L"    \"found\": " << state.found << L",\n";
-    file << L"    \"downloaded\": " << state.downloaded << L",\n";
-    file << L"    \"installed\": " << state.installed << L",\n";
-    file << L"    \"skipped\": " << state.skipped << L",\n";
-    file << L"    \"failed\": " << state.failed << L",\n";
-    file << L"    \"avUpdated\": " << state.avUpdated << L",\n";
-    file << L"    \"avFailed\": " << state.avFailed << L"\n";
+    file << L"    \"wuRepaired\": " << (state.wuRepaired ? 1 : 0) << L"\n";
     file << L"}\n";
 
     return true;

@@ -8,6 +8,7 @@
 #include "scheduler.hpp"
 #include "state.hpp"
 #include "stress.hpp"
+#include "textio.hpp"
 #include "update.hpp"
 
 #include "../resources/resource.h"
@@ -23,6 +24,7 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -139,16 +141,25 @@ bool launchDetached(const std::filesystem::path& exe, const std::wstring& args,
 
 const wchar_t* kGuideText =
     L"ATUALIZAÇÕES\r\n"
-    L"  • Atualizar tudo — Windows + drivers + antivírus (respeita o filtro)\r\n"
+    L"  • Atualizar tudo — Windows + drivers + antivírus\r\n"
     L"  • Só Windows — atualizações do Windows e antivírus, nunca um driver\r\n"
     L"  • Só drivers — drivers de todos os dispositivos pelo Windows Update,\r\n"
     L"    nunca uma atualização do Windows\r\n"
     L"  • No fim: resolução máxima, instalador AMD/NVIDIA no Ambiente de Trabalho\r\n"
     L"    (Lenovo/ThinkPad: também o System Update) e o painel Definições →\r\n"
     L"    Windows Update fica com a verificação de hoje\r\n"
-    L"  • Filtro de updates — verde = instalar, vermelho = bloquear\r\n"
+    L"  • Filtro de updates — verde = instalar, vermelho = bloquear; vale para os três\r\n"
+    L"    modos e bloqueia também as versões seguintes da mesma atualização\r\n"
     L"  • Interruptor — testes automáticos após atualizar\r\n"
     L"  • Se a atualização falhar, a ferramenta fecha e reabre sozinha uma vez\r\n"
+    L"  • Se a mesma atualização falhar duas vezes, o Windows Update é reparado\r\n"
+    L"    sozinho (serviços, cache de transferências, catroot2) e tenta de novo\r\n"
+    L"\r\n"
+    L"ESTADO DO PC E RELATÓRIO\r\n"
+    L"  • No fim: Windows ativado? Dispositivos com erro no Gestor de Dispositivos?\r\n"
+    L"  • Relatório — o que foi instalado, falhou ou ignorado e porquê, a reparação,\r\n"
+    L"    a configuração final e os testes; \"Guardar em ficheiro\" grava um .txt no\r\n"
+    L"    Ambiente de Trabalho\r\n"
     L"\r\n"
     L"BANCADA DE TESTES / MACRO\r\n"
     L"  Deploy: Ambiente de Trabalho\\SingleUpdate.exe + helpers\\\r\n"
@@ -371,6 +382,8 @@ int App::run() {
 
     // Ensure Desktop\helpers\ + stress.ini / uia_stress.ps1 exist.
     Stress::ensureAssets(currentExecutable());
+    // Ready by the time "Relatório" is clicked (the licensing query is slow).
+    startHealthCheck();
     // Default the chooser's "auto stress" toggle to the AutoRunStress setting.
     autoStressAfterUpdate_ = Stress::loadConfig(currentExecutable()).autoRunStress;
     if (autoStressOverride_ >= 0) {
@@ -567,12 +580,13 @@ void App::initWidgets() {
     add(IDC_RUN_TESTS, L"Testes automáticos", L"Abre as ferramentas e reproduz a macro",
         ButtonStyle::Accent, Icon::Play);
     add(IDC_OPEN_TOOLS, L"Abrir ferramentas", L"Sem macro", ButtonStyle::Glass, Icon::Grid);
-    add(IDC_MONITOR, L"Sensores", L"Temperaturas", ButtonStyle::Glass, Icon::Pulse);
+    add(IDC_MONITOR, L"Sensores", L"Hardware · bateria", ButtonStyle::Glass, Icon::Pulse);
     add(IDC_RECORD_MACRO, L"Gravar macro", L"MacroHelper · F10 para parar", ButtonStyle::Glass,
         Icon::Record);
     add(IDC_REOPEN_TOGGLE, L"Reabrir após reinício", L"", ButtonStyle::Glass, Icon::None, true);
     add(IDC_RETRY, L"Tentar novamente", L"", ButtonStyle::Primary, Icon::Retry);
     add(IDC_GUIDE, L"Guia", L"", ButtonStyle::Ghost, Icon::Info);
+    add(IDC_REPORT, L"Relatório", L"", ButtonStyle::Glass, Icon::Document);
     add(IDC_UNINSTALL, L"Desinstalar", L"", ButtonStyle::Danger, Icon::None);
     add(IDC_CLOSE, L"Fechar", L"", ButtonStyle::Glass, Icon::None);
 }
@@ -739,7 +753,7 @@ void App::layout(int width, int height) {
         w.visible = false;
     }
     cardLeft_ = cardRight_ = hintRect_ = chipsRect_ = RECT{};
-    heroRect_ = ringRect_ = statsRect_ = activityRect_ = detailRect_ = RECT{};
+    heroRect_ = ringRect_ = statsRect_ = activityRect_ = detailRect_ = healthRect_ = RECT{};
 
     const int margin = px(26.0f);
     const int iconSize = px(38.0f);
@@ -849,6 +863,8 @@ void App::layoutHome(int top, int bottom) {
     const Widget* close = widget(IDC_CLOSE);
     if (close != nullptr) {
         place(IDC_GUIDE, margin, close->rc.top, px(104.0f), close->rc.bottom - close->rc.top);
+        place(IDC_REPORT, margin + px(114.0f), close->rc.top, px(136.0f),
+              close->rc.bottom - close->rc.top);
     }
 }
 
@@ -887,6 +903,10 @@ void App::layoutDone(int top, int bottom) {
         y = statsRect_.bottom + gap;
     }
 
+    // Windows activation + Device Manager, side by side.
+    healthRect_ = RECT{margin, y, clientW_ - margin, y + px(58.0f)};
+    y = healthRect_.bottom + gap;
+
     const bool actions = uninstallState_ == 0;
     const int actionsH = px(44.0f);
     const int detailBottom = actions ? bottom - actionsH - gap : bottom;
@@ -898,10 +918,11 @@ void App::layoutDone(int top, int bottom) {
     const int actionsY = bottom - actionsH;
     const int fullW = clientW_ - margin * 2;
     if (doneSuccess_) {
-        const int w = (fullW - gap * 2) / 3;
+        const int w = (fullW - gap * 3) / 4;
         place(IDC_OPEN_TOOLS, margin, actionsY, w, actionsH);
         place(IDC_RUN_TESTS, margin + w + gap, actionsY, w, actionsH);
-        place(IDC_MONITOR, margin + (w + gap) * 2, actionsY, fullW - (w + gap) * 2, actionsH);
+        place(IDC_MONITOR, margin + (w + gap) * 2, actionsY, w, actionsH);
+        place(IDC_REPORT, margin + (w + gap) * 3, actionsY, fullW - (w + gap) * 3, actionsH);
         const Widget* close = widget(IDC_CLOSE);
         if (close != nullptr) {
             place(IDC_REOPEN_TOGGLE, margin, close->rc.top, px(290.0f),
@@ -909,6 +930,7 @@ void App::layoutDone(int top, int bottom) {
         }
     } else {
         place(IDC_RETRY, margin, actionsY, px(230.0f), actionsH);
+        place(IDC_REPORT, margin + px(230.0f) + gap, actionsY, px(170.0f), actionsH);
     }
 }
 
@@ -1124,6 +1146,10 @@ void App::showFinishedScreen(bool success, const std::wstring& detail) {
                        L"Windows → Proteção contra vírus e ameaças.\r\n\r\n";
         }
 
+        if (!repairLog_.empty()) {
+            summary += L"Windows Update: " + repairLog_ + L".\r\n\r\n";
+        }
+
         if (!postSummary_.empty()) {
             summary += L"Configuração pós-atualização:\r\n" + postSummary_ + L"\r\n";
         }
@@ -1142,6 +1168,9 @@ void App::showFinishedScreen(bool success, const std::wstring& detail) {
     doneSummary_ = summary;
     doneHint_.clear();
     stressLog_.clear();
+    saveSessionInfo();
+    // Drivers may have changed: check activation + Device Manager again.
+    startHealthCheck();
     detailScroll_ = 0;
     detailStickBottom_ = false;
 
@@ -1445,9 +1474,8 @@ void App::beginUpdate(UpdateMode mode) {
     updateMode_ = mode;
     updateWithoutDrivers_ = (mode == UpdateMode::NoDrivers);
 
-    if (mode == UpdateMode::Full) {
-        loadExcludedTitles();
-    }
+    // The update filter applies to every mode.
+    loadExcludedTitles();
 
     allowClose_ = false;
     setWidgetEnabled(IDC_CLOSE, false);
@@ -1776,10 +1804,12 @@ void App::worker() {
         if (updateMode_ == UpdateMode::DriversOnly) {
             logger_.log(L"Modo: só drivers — a pesquisa pede apenas drivers (Type='Driver'), "
                         L"nunca atualizações do Windows.");
-        } else if (!excludedTitles_.empty()) {
-            logger_.log(L"Filtro updates: " + std::to_wstring(excludedTitles_.size()) +
-                        L" atualização(ões) bloqueada(s) em helpers\\update_filter.txt.");
         }
+    }
+    if (!excludedTitles_.empty()) {
+        logger_.log(L"Filtro updates: " + std::to_wstring(excludedTitles_.size()) +
+                    L" atualização(ões) bloqueada(s) em helpers\\update_filter.txt (por família: "
+                    L"também as versões novas).");
     }
 
     for (int attempt = 0; attempt < 30 && running_; ++attempt) {
@@ -1812,28 +1842,12 @@ void App::worker() {
     runNumber_ = savedState.rebootCount + 1;
     executionType_ = isContinuation ? L"Resume after reboot" : L"Fresh start";
 
-    priorStats_ = UpdateStats{};
     sessionStartUnix_ = unixNow();
-    if (isContinuation) {
-        priorStats_.found = savedState.found;
-        priorStats_.downloaded = savedState.downloaded;
-        priorStats_.installed = savedState.installed;
-        priorStats_.skipped = savedState.skipped;
-        priorStats_.failed = savedState.failed;
-        priorStats_.avUpdated = savedState.avUpdated;
-        priorStats_.avFailed = savedState.avFailed;
-        priorStats_.finished = priorStats_.installed + priorStats_.skipped + priorStats_.failed;
-        if (savedState.startedAt > 0) {
-            sessionStartUnix_ = savedState.startedAt;
-        }
+    if (isContinuation && savedState.startedAt > 0) {
+        sessionStartUnix_ = savedState.startedAt;
     }
-    stats_ = priorStats_;
-    {
-        auto* copy = new UpdateStats(priorStats_);
-        if (!PostMessageW(hwnd_, WM_APP_STATS, 0, reinterpret_cast<LPARAM>(copy))) {
-            delete copy;
-        }
-    }
+    wuRepaired_ = isContinuation && savedState.wuRepaired;
+    repairLog_.clear();
 
     if (isContinuation) {
         logger_.log(L"Resuming after reboot (reboot #" + std::to_wstring(savedState.rebootCount) +
@@ -1908,24 +1922,23 @@ void App::worker() {
     });
 
     engine.setStatsCallback([this](const UpdateStats& snapshot) {
-        // Counters of the whole session: this run plus the runs before the reboots.
-        UpdateStats total = snapshot;
-        total.found += priorStats_.found;
-        total.downloaded += priorStats_.downloaded;
-        total.installed += priorStats_.installed;
-        total.skipped += priorStats_.skipped;
-        total.failed += priorStats_.failed;
-        total.finished += priorStats_.finished;
-        total.avUpdated += priorStats_.avUpdated;
-        total.avFailed += priorStats_.avFailed;
-        stats_ = total;
-        auto* copy = new UpdateStats(total);
+        // Whole-session counters (the engine's ledger spans the reboots), each
+        // update counted once however many times the searches list it.
+        stats_ = snapshot;
+        auto* copy = new UpdateStats(snapshot);
         if (!PostMessageW(hwnd_, WM_APP_STATS, 0, reinterpret_cast<LPARAM>(copy))) {
             delete copy;
         }
     });
 
-    if (updateMode_ == UpdateMode::Full && !excludedTitles_.empty()) {
+    // Fresh start: new ledger. After a reboot: keep what was already counted.
+    engine.useLedger(StateManager::baseDir() / L"update_ledger.txt", isContinuation);
+    if (!isContinuation) {
+        std::error_code ec;
+        std::filesystem::remove(StateManager::baseDir() / L"last_session.txt", ec);
+    }
+
+    if (!excludedTitles_.empty()) {
         engine.setExcludedTitles(excludedTitles_);
     }
     if (updateMode_ == UpdateMode::NoDrivers) {
@@ -1949,6 +1962,14 @@ void App::worker() {
             logger_.log(L"Update cycle failed (" + std::to_wstring(consecutiveFailures) + L"/" +
                         std::to_wstring(kMaxConsecutiveFailures) + L"): " +
                         (cycle.message.empty() ? L"unknown error" : cycle.message));
+            // Second failure in a row (or the same update failing twice): repair
+            // Windows Update once, then start counting again.
+            if (!wuRepaired_ && (consecutiveFailures >= 2 || engine.repeatedFailures() > 0)) {
+                repairWindowsUpdate(cycle.message.empty() ? L"o ciclo de atualização falhou"
+                                                          : firstLine(cycle.message));
+                consecutiveFailures = 0;
+                continue;
+            }
             if (consecutiveFailures < kMaxConsecutiveFailures) {
                 logger_.status(L"A tentar de novo após uma falha temporária");
                 postText(hwnd_, WM_APP_PHASE, L"", static_cast<WPARAM>(RingPhase::Checking));
@@ -1964,6 +1985,12 @@ void App::worker() {
 
         consecutiveFailures = 0;
         finalVerificationDone_ = cycle.finalVerificationDone || finalVerificationDone_;
+
+        if (!wuRepaired_ && !cycle.rebootRequired && !cycle.upToDate && engine.repeatedFailures() > 0) {
+            repairWindowsUpdate(std::to_wstring(engine.repeatedFailures()) +
+                                L" atualização(ões) falharam duas vezes");
+            continue;
+        }
 
         if (cycle.upToDate) {
             runPostUpdateTasks();
@@ -2002,17 +2029,9 @@ void App::worker() {
             state.withoutDrivers = updateWithoutDrivers_;
             state.updateMode = static_cast<int>(updateMode_);
             state.startedAt = sessionStartUnix_;
-            state.found = stats_.found;
-            state.downloaded = stats_.downloaded;
-            state.installed = stats_.installed;
-            state.skipped = stats_.skipped;
-            state.failed = stats_.failed;
-            state.avUpdated = stats_.avUpdated;
-            state.avFailed = stats_.avFailed;
+            state.wuRepaired = wuRepaired_;
             stateManager.save(state);
-            if (updateMode_ == UpdateMode::Full) {
-                saveExcludedTitles();
-            }
+            saveExcludedTitles();
 
             {
                 Scheduler scheduler(exe);
@@ -2036,6 +2055,438 @@ void App::worker() {
         postText(hwnd_, WM_APP_CURRENT, L"A procurar mais atualizações após a última instalação...");
         Sleep(1000);
     }
+}
+
+// Worker thread: the standard Windows Update repair, at most once per session.
+void App::repairWindowsUpdate(const std::wstring& reason) {
+    wuRepaired_ = true;
+    logger_.status(L"A reparar o Windows Update...");
+    postText(hwnd_, WM_APP_PHASE, L"", static_cast<WPARAM>(RingPhase::Checking));
+    postText(hwnd_, WM_APP_CURRENT,
+             L"A reparar o Windows Update (serviços, cache de transferências, catroot2)...");
+    logger_.log(L"Repairing Windows Update components — reason: " + reason);
+    std::wstring detail;
+    const bool ok = UpdateEngine::repairComponents(&detail);
+    logger_.log(L"Windows Update repair " + std::wstring(ok ? L"done: " : L"incomplete: ") + detail);
+    repairLog_ = std::wstring(ok ? L"Reparado" : L"Reparação incompleta") + L" — motivo: " + reason +
+                 L". Serviços reiniciados, cache de transferências e catroot2 limpos (" + detail + L")";
+    postText(hwnd_, WM_APP_CURRENT, L"Windows Update reparado — a tentar de novo as atualizações...");
+    Sleep(3000);
+}
+
+// ---------------------------------------------------------------------------
+// PC state (activation + Device Manager) and the report
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::wstring formatDate(long long unixSeconds) {
+    if (unixSeconds <= 0) {
+        return L"—";
+    }
+    ULARGE_INTEGER t{};
+    t.QuadPart = static_cast<ULONGLONG>(unixSeconds + 11644473600LL) * 10000000ULL;
+    FILETIME utc{t.LowPart, t.HighPart};
+    FILETIME local{};
+    SYSTEMTIME st{};
+    FileTimeToLocalFileTime(&utc, &local);
+    FileTimeToSystemTime(&local, &st);
+    wchar_t buffer[48]{};
+    swprintf(buffer, 48, L"%02u/%02u/%04u %02u:%02u", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute);
+    return buffer;
+}
+
+const wchar_t* modeName(int mode) {
+    switch (mode) {
+        case 1:
+            return L"Só Windows (sem drivers)";
+        case 2:
+            return L"Só drivers";
+        default:
+            return L"Atualizar tudo (Windows + drivers + antivírus)";
+    }
+}
+
+std::wstring oneLine(std::wstring text) {
+    for (wchar_t& c : text) {
+        if (c == L'\r' || c == L'\n') {
+            c = L' ';
+        }
+    }
+    return text;
+}
+
+std::filesystem::path sessionInfoPath() {
+    return StateManager::baseDir() / L"last_session.txt";
+}
+
+}  // namespace
+
+void App::startHealthCheck() {
+    const int generation = ++healthGeneration_;
+    healthReady_ = false;
+    const HWND hwnd = hwnd_;
+    std::thread([hwnd, generation] {
+        auto* snapshot = new Health::Snapshot(Health::collect());
+        if (hwnd == nullptr ||
+            !PostMessageW(hwnd, WM_APP_HEALTH, static_cast<WPARAM>(generation),
+                          reinterpret_cast<LPARAM>(snapshot))) {
+            delete snapshot;
+        }
+    }).detach();
+}
+
+void App::drawHealth(Canvas& canvas, const RECT& clip) {
+    if (isEmptyRect(healthRect_) || !intersects(clip, healthRect_)) {
+        return;
+    }
+    enum class Tone { Ok, Warn, Fail, Pending };
+    const RectF area = ui::toRectF(healthRect_);
+    const float gap = canvas.s(12.0f);
+    const float cellW = (area.Width - gap) / 2.0f;
+    const auto cell = [&](float x, Tone tone, const std::wstring& title, const std::wstring& sub) {
+        const RectF r(x, area.Y, cellW, area.Height);
+        canvas.glass(r, 8.0f);
+        Color color = ui::color::dim();
+        ui::Icon icon = ui::Icon::Info;
+        switch (tone) {
+            case Tone::Ok:
+                color = ui::color::green();
+                icon = ui::Icon::Check;
+                break;
+            case Tone::Warn:
+                color = ui::color::amber();
+                icon = ui::Icon::Warning;
+                break;
+            case Tone::Fail:
+                color = ui::color::red();
+                icon = ui::Icon::Cross;
+                break;
+            case Tone::Pending:
+                break;
+        }
+        const float d = canvas.s(32.0f);
+        const RectF circle(r.X + canvas.s(14.0f), r.Y + (r.Height - d) / 2.0f, d, d);
+        canvas.fillRound(circle, 16.0f, ui::withAlpha(color, 34));
+        canvas.strokeRound(circle, 16.0f, ui::withAlpha(color, 190), 1.2f);
+        const float iconSize = canvas.s(15.0f);
+        canvas.icon(icon, RectF(circle.X + (d - iconSize) / 2.0f, circle.Y + (d - iconSize) / 2.0f, iconSize,
+                                iconSize),
+                    color);
+        const float tx = circle.GetRight() + canvas.s(12.0f);
+        const float tw = r.GetRight() - canvas.s(12.0f) - tx;
+        canvas.text(title, RectF(tx, r.Y + canvas.s(9.0f), tw, canvas.s(21.0f)),
+                    canvas.fitSize(title, 13.5f, 11.0f, Weight::Semibold, tw), Weight::Semibold,
+                    tone == Tone::Pending ? ui::color::muted() : ui::color::text(),
+                    ui::kLeft | ui::kVCenter | ui::kEllipsis);
+        canvas.text(sub, RectF(tx, r.Y + canvas.s(30.0f), tw, canvas.s(18.0f)), 11.0f, Weight::Regular,
+                    ui::color::muted(), ui::kLeft | ui::kVCenter | ui::kEllipsis);
+    };
+
+    // Windows activation.
+    if (!healthReady_) {
+        cell(area.X, Tone::Pending, L"A verificar a ativação do Windows...", L"Licença do Windows");
+    } else {
+        const Health::Activation& a = health_.activation;
+        std::wstring product = health_.os.product.empty() ? std::wstring(L"Windows") : health_.os.product;
+        if (!a.known) {
+            cell(area.X, Tone::Warn, L"Ativação por confirmar", a.statusText);
+        } else if (a.activated) {
+            cell(area.X, Tone::Ok, L"Windows ativado — licença válida",
+                 product + (a.channel.empty() ? std::wstring() : L" · " + a.channel));
+        } else {
+            cell(area.X, Tone::Fail, L"Windows não está ativado", product + L" · " + a.statusText);
+        }
+    }
+
+    // Device Manager.
+    const float x2 = area.X + cellW + gap;
+    if (!healthReady_) {
+        cell(x2, Tone::Pending, L"A verificar o Gestor de Dispositivos...", L"Drivers e dispositivos");
+    } else {
+        const Health::Devices& d = health_.devices;
+        if (!d.known) {
+            cell(x2, Tone::Warn, L"Gestor de Dispositivos por confirmar", L"Não foi possível ler os dispositivos");
+        } else if (d.problems.empty()) {
+            cell(x2, Tone::Ok, L"Todos os drivers a funcionar",
+                 L"Sem erros no Gestor de Dispositivos · " + std::to_wstring(d.checked) + L" dispositivos");
+        } else {
+            const auto& first = d.problems.front();
+            const size_t more = d.problems.size() - 1;
+            cell(x2, Tone::Warn,
+                 std::to_wstring(d.problems.size()) +
+                     (d.problems.size() == 1 ? L" dispositivo com erro" : L" dispositivos com erro"),
+                 first.name + L" — " + first.problem +
+                     (more > 0 ? L" (+" + std::to_wstring(more) + L")" : std::wstring()));
+        }
+    }
+}
+
+void App::saveSessionInfo() {
+    std::wstring text;
+    const auto put = [&text](const wchar_t* key, const std::wstring& value) {
+        text += std::wstring(key) + L"=" + oneLine(value) + L"\n";
+    };
+    put(L"mode", std::to_wstring(static_cast<int>(updateMode_)));
+    put(L"started", std::to_wstring(sessionStartUnix_.load()));
+    put(L"finished", std::to_wstring(unixNow()));
+    put(L"reboots", std::to_wstring(std::max(0, runNumber_ - 1)));
+    put(L"success", doneSuccess_ ? L"1" : L"0");
+    put(L"headline", doneSubtitle_);
+    put(L"repair", repairLog_);
+    size_t pos = 0;
+    while (pos < postSummary_.size()) {
+        size_t end = postSummary_.find(L'\n', pos);
+        if (end == std::wstring::npos) {
+            end = postSummary_.size();
+        }
+        std::wstring line = postSummary_.substr(pos, end - pos);
+        pos = end + 1;
+        while (!line.empty() && (line.back() == L'\r' || line.back() == L' ')) {
+            line.pop_back();
+        }
+        if (!line.empty()) {
+            put(L"post", line);
+        }
+    }
+    textio::writeFile(sessionInfoPath(), text);
+}
+
+Report::Document App::buildReport() {
+    using Report::Item;
+    using Report::Mark;
+    Report::Document doc;
+
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t stamp[48]{};
+    swprintf(stamp, 48, L"%02u/%02u/%04u %02u:%02u", now.wDay, now.wMonth, now.wYear, now.wHour, now.wMinute);
+    doc.title = L"Relatório — " + (health_.os.computer.empty() ? std::wstring(L"este PC") : health_.os.computer);
+    doc.subtitle = health_.os.product + (health_.os.version.empty() ? L"" : L" " + health_.os.version) +
+                   L" · gerado em " + stamp;
+
+    // ---- State of the PC ----
+    {
+        Report::Section section;
+        section.title = L"Estado do PC";
+        int issues = 0;
+        const Health::Activation& a = health_.activation;
+        if (!a.known) {
+            ++issues;
+            section.items.push_back(Item{Mark::Warn, L"Ativação do Windows por confirmar", a.statusText});
+        } else if (a.activated) {
+            section.items.push_back(Item{Mark::Ok, L"Windows ativado — licença válida",
+                                         a.channel.empty() ? std::wstring() : L"Canal da licença: " + a.channel});
+        } else {
+            ++issues;
+            section.items.push_back(Item{Mark::Fail, L"Windows não está ativado", a.statusText});
+        }
+        const Health::Devices& d = health_.devices;
+        if (!d.known) {
+            ++issues;
+            section.items.push_back(Item{Mark::Warn, L"Não foi possível ler o Gestor de Dispositivos", L""});
+        } else if (d.problems.empty()) {
+            section.items.push_back(Item{Mark::Ok, L"Todos os drivers a funcionar",
+                                         L"Nenhum dispositivo com erro no Gestor de Dispositivos (" +
+                                             std::to_wstring(d.checked) + L" verificados)"});
+        } else {
+            issues += static_cast<int>(d.problems.size());
+            section.items.push_back(Item{Mark::Fail,
+                                         std::to_wstring(d.problems.size()) +
+                                             L" dispositivo(s) com erro no Gestor de Dispositivos",
+                                         L"Aparecem com o triângulo amarelo; detalhes abaixo"});
+            for (const auto& p : d.problems) {
+                section.items.push_back(Item{Mark::Warn, p.name,
+                                             (p.deviceClass.empty() ? L"" : p.deviceClass + L" — ") + p.problem +
+                                                 L" (código " + std::to_wstring(p.code) + L")"});
+            }
+        }
+        for (const auto& p : d.disabled) {
+            section.items.push_back(Item{Mark::Info, L"Desativado: " + p.name, p.deviceClass});
+        }
+        section.summary = issues == 0 ? L"tudo em ordem" : std::to_wstring(issues) + L" a resolver";
+        doc.sections.push_back(std::move(section));
+    }
+
+    // ---- Last update session ----
+    std::unordered_map<std::wstring, std::wstring> info;
+    std::vector<std::wstring> post;
+    {
+        const std::wstring content = textio::readFile(sessionInfoPath());
+        size_t pos = 0;
+        while (pos < content.size()) {
+            size_t end = content.find(L'\n', pos);
+            if (end == std::wstring::npos) {
+                end = content.size();
+            }
+            const std::wstring line = content.substr(pos, end - pos);
+            pos = end + 1;
+            const size_t eq = line.find(L'=');
+            if (eq == std::wstring::npos) {
+                continue;
+            }
+            const std::wstring key = line.substr(0, eq);
+            const std::wstring value = line.substr(eq + 1);
+            if (key == L"post") {
+                post.push_back(value);
+            } else {
+                info[key] = value;
+            }
+        }
+    }
+    const auto rows = UpdateEngine::readLedger(StateManager::baseDir() / L"update_ledger.txt");
+    {
+        Report::Section section;
+        section.title = L"Atualizações — última sessão";
+        if (info.empty() && rows.empty()) {
+            section.summary = L"sem registo";
+            section.items.push_back(
+                Item{Mark::Info, L"Ainda não há nenhuma sessão de atualização registada neste PC.", L""});
+        } else {
+            int installed = 0;
+            int failed = 0;
+            int skipped = 0;
+            for (const auto& row : rows) {
+                installed += row.outcome == L'I';
+                failed += row.outcome == L'F';
+                skipped += row.outcome == L'S';
+            }
+            section.summary = std::to_wstring(installed) + L" instaladas · " + std::to_wstring(failed) +
+                              L" falhadas · " + std::to_wstring(skipped) + L" ignoradas · " +
+                              std::to_wstring(rows.size()) + L" encontradas";
+            if (!info.empty()) {
+                const long long started = _wtoi64(info[L"started"].c_str());
+                const long long finished = _wtoi64(info[L"finished"].c_str());
+                section.items.push_back(Item{Mark::Info, L"Modo: " + std::wstring(modeName(_wtoi(info[L"mode"].c_str()))),
+                                             L"Início " + formatDate(started) + L" · fim " + formatDate(finished) +
+                                                 L" · " + formatDuration(finished - started) + L" · " +
+                                                 info[L"reboots"] + L" reinício(s)"});
+                const bool ok = info[L"success"] == L"1";
+                section.items.push_back(Item{ok ? Mark::Ok : Mark::Fail,
+                                             ok ? L"Sessão concluída" : L"Sessão interrompida por um erro",
+                                             info[L"headline"]});
+            } else {
+                section.items.push_back(Item{Mark::Warn, L"Sessão ainda a decorrer ou interrompida", L""});
+            }
+            const auto addRows = [&](wchar_t outcome) {
+                for (const auto& row : rows) {
+                    if (row.outcome != outcome) {
+                        continue;
+                    }
+                    Item item;
+                    item.text = row.title.empty() ? L"(sem título)" : row.title;
+                    switch (outcome) {
+                        case L'F':
+                            item.mark = Mark::Fail;
+                            item.detail = L"Falhou" + (row.failCount > 1 ? L" " + std::to_wstring(row.failCount) + L" vezes" : std::wstring()) +
+                                          (row.note.empty() ? std::wstring() : L": " + row.note);
+                            break;
+                        case L'I':
+                            item.mark = Mark::Ok;
+                            item.detail = std::wstring(row.antivirus ? L"Antivírus · " : L"") + L"Instalada" +
+                                          (row.failCount > 0 ? L" (depois de " + std::to_wstring(row.failCount) +
+                                                                   L" falha(s))"
+                                                             : std::wstring());
+                            break;
+                        case L'S':
+                            item.mark = Mark::Warn;
+                            item.detail = L"Ignorada" + (row.note.empty() ? std::wstring() : L": " + row.note);
+                            break;
+                        default:
+                            item.mark = Mark::Info;
+                            item.detail = L"Não processada nesta sessão";
+                            break;
+                    }
+                    section.items.push_back(std::move(item));
+                }
+            };
+            addRows(L'F');
+            addRows(L'I');
+            addRows(L'S');
+            addRows(L'P');
+        }
+        doc.sections.push_back(std::move(section));
+    }
+
+    // ---- Windows Update repair ----
+    if (!info[L"repair"].empty()) {
+        Report::Section section;
+        section.title = L"Reparação do Windows Update";
+        const bool ok = info[L"repair"].rfind(L"Reparado", 0) == 0;
+        section.summary = ok ? L"feita" : L"incompleta";
+        const std::wstring& repair = info[L"repair"];
+        const size_t reason = repair.find(L" — motivo: ");
+        section.items.push_back(Item{ok ? Mark::Ok : Mark::Warn,
+                                     ok ? L"Windows Update reparado automaticamente"
+                                        : L"Reparação do Windows Update incompleta",
+                                     reason == std::wstring::npos ? repair : L"Motivo: " + repair.substr(reason + 11)});
+        doc.sections.push_back(std::move(section));
+    }
+
+    // ---- Final configuration ----
+    if (!post.empty()) {
+        Report::Section section;
+        section.title = L"Configuração final";
+        for (const auto& line : post) {
+            const bool problem = line.find(L"recusou") != std::wstring::npos ||
+                                 line.find(L"não foi") != std::wstring::npos ||
+                                 line.find(L"Não foi") != std::wstring::npos ||
+                                 line.find(L"failed") != std::wstring::npos;
+            const size_t colon = line.find(L": ");
+            if (colon != std::wstring::npos && colon < 48) {
+                section.items.push_back(Item{problem ? Mark::Warn : Mark::Ok, line.substr(0, colon),
+                                             line.substr(colon + 2)});
+            } else {
+                section.items.push_back(Item{problem ? Mark::Warn : Mark::Ok, line, L""});
+            }
+        }
+        doc.sections.push_back(std::move(section));
+    }
+
+    // ---- Test bench (this run of the app) ----
+    if (!stressLog_.empty()) {
+        Report::Section section;
+        section.title = L"Bancada de testes";
+        section.summary = stressRunning_ ? L"a correr" : L"";
+        size_t pos = 0;
+        while (pos < stressLog_.size()) {
+            size_t end = stressLog_.find(L'\n', pos);
+            if (end == std::wstring::npos) {
+                end = stressLog_.size();
+            }
+            std::wstring line = stressLog_.substr(pos, end - pos);
+            pos = end + 1;
+            while (!line.empty() && (line.back() == L'\r' || line.back() == L' ')) {
+                line.pop_back();
+            }
+            while (!line.empty() && (line.front() == L'•' || line.front() == L' ')) {
+                line.erase(line.begin());
+            }
+            if (line.empty()) {
+                continue;
+            }
+            const bool bad = line.find(L"Failed") != std::wstring::npos ||
+                             line.find(L"Missing") != std::wstring::npos ||
+                             line.find(L"errors") != std::wstring::npos;
+            section.items.push_back(Item{bad ? Mark::Warn : Mark::Info, line, L""});
+        }
+        doc.sections.push_back(std::move(section));
+    }
+    return doc;
+}
+
+void App::showReport() {
+    if (!healthReady_) {
+        // The background check has not finished yet: do it now.
+        HCURSOR previous = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        ++healthGeneration_;
+        health_ = Health::collect();
+        healthReady_ = true;
+        SetCursor(previous);
+        invalidate(&healthRect_);
+    }
+    const Report::Document document = buildReport();
+    Report::show(hwnd_, instance_, document, health_.os.computer);
 }
 
 void App::finishSuccess() {
@@ -2598,6 +3049,7 @@ void App::drawDone(Canvas& canvas, const RECT& clip) {
     }
 
     drawStats(canvas, clip);
+    drawHealth(canvas, clip);
 
     if (!isEmptyRect(detailRect_) && intersects(clip, detailRect_)) {
         const RectF r = ui::toRectF(detailRect_);
@@ -2804,6 +3256,9 @@ void App::onCommand(int id) {
             break;
         case IDC_GUIDE:
             showGuide();
+            break;
+        case IDC_REPORT:
+            showReport();
             break;
         case IDC_RETRY:
             if (uiDoneMode_ && !doneSuccess_) {
@@ -3073,6 +3528,18 @@ LRESULT App::handleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_DONE:
             finishSuccess();
             return 0;
+        case WM_APP_HEALTH: {
+            auto* snapshot = reinterpret_cast<Health::Snapshot*>(lParam);
+            if (snapshot) {
+                if (static_cast<int>(wParam) == healthGeneration_) {
+                    health_ = *snapshot;
+                    healthReady_ = true;
+                    invalidate(&healthRect_);
+                }
+                delete snapshot;
+            }
+            return 0;
+        }
         case WM_APP_REBOOT:
             requestReboot();
             return 0;
@@ -3187,7 +3654,7 @@ int App::runSnapshot(const std::filesystem::path& directory) {
         ReleaseDC(nullptr, screenDc);
     };
 
-    const int sizes[][2] = {{940, 580}, {780, 500}, {1340, 700}, {1264, 950}};
+    const int sizes[][2] = {{940, 580}, {780, 500}, {1340, 700}, {1264, 950}, {1880, 1160}};
     const auto all = [&](const std::wstring& name) {
         for (const auto& size : sizes) {
             shot(name, size[0], size[1]);
@@ -3232,6 +3699,20 @@ int App::runSnapshot(const std::filesystem::path& directory) {
     lastCurrent_ = L"A procurar atualizações no Windows Update...";
     animFrame_ = 13;
     shot(L"3_searching", 940, 580);
+    shot(L"3_searching", 1880, 1160);
+
+    // PC state for the done screens.
+    health_.os.computer = L"DESKTOP-4F2K9";
+    health_.os.product = L"Windows 11 Pro";
+    health_.os.version = L"24H2 (26100.3194)";
+    health_.activation.known = true;
+    health_.activation.activated = true;
+    health_.activation.status = 1;
+    health_.activation.statusText = L"Licença ativa";
+    health_.activation.channel = L"Retail";
+    health_.devices.known = true;
+    health_.devices.checked = 214;
+    healthReady_ = true;
 
     // Done — success with stress log
     uiDoneMode_ = true;
@@ -3267,6 +3748,67 @@ int App::runSnapshot(const std::filesystem::path& directory) {
     uiStats_.failed = 1;
     shot(L"5_error", 940, 580);
     shot(L"5_error", 780, 500);
+    shot(L"5_error", 1880, 1160);
+
+    // Done — problems in the PC state
+    doneSuccess_ = true;
+    doneTitle_ = L"Concluído — este PC está pronto";
+    doneSubtitle_ = L"As atualizações disponíveis foram processadas — algumas falharam (ver contadores).";
+    doneSummary_ = L"22 atualizações instaladas com sucesso em 1 h 13 min (2 reinícios).\r\n\r\n"
+                   L"Windows Update: Reparado — motivo: 1 atualização(ões) falharam duas vezes.\r\n\r\n"
+                   L"Configuração pós-atualização:\r\nEcrã: Resolution set to 1920 x 1080 @ 32-bit.";
+    uiStats_.installed = 22;
+    health_.activation.activated = false;
+    health_.activation.status = 5;
+    health_.activation.statusText = L"Não ativado (modo de notificação)";
+    health_.devices.problems = {
+        {L"Controlador de Rede", L"Other", 28, L"drivers não instalados"},
+        {L"NVIDIA GeForce GTX 1650", L"Display", 43, L"o Windows parou o dispositivo porque reportou problemas"}};
+    health_.devices.disabled = {{L"Intel(R) Wireless Bluetooth(R)", L"Bluetooth", 22, L"desativado"}};
+    layout();
+    shot(L"6_done_problems", 940, 580);
+    shot(L"6_done_problems", 1880, 1160);
+
+    // Report window, with a fake session on disk.
+    {
+        const auto ledger = StateManager::baseDir() / L"update_ledger.txt";
+        const auto info = StateManager::baseDir() / L"last_session.txt";
+        textio::writeFile(
+            ledger,
+            L"I10\t0\ta1\t2026-12 Atualização Cumulativa para Windows 11 Version 24H2 para sistemas baseados em x64 (KB5051987) (26100.3194)\t\n"
+            L"I11\t0\ta2\tSecurity Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.423.9.0)\t\n"
+            L"I10\t1\ta3\tIntel Corporation - Display - 32.0.101.6078\t\n"
+            L"F10\t2\ta4\tRealtek Semiconductor Corp. - Extension - 10.0.22621.31313\tinstall — Failed (0x80070103 — The driver is already installed)\n"
+            L"S00\t0\ta5\t2026-12 Cumulative Update Preview for .NET Framework 3.5 and 4.8.1 (KB5050577)\tbloqueada pelo filtro de updates\n");
+        const long long end = unixNow();
+        textio::writeFile(info, L"mode=0\nstarted=" + std::to_wstring(end - 4380) + L"\nfinished=" + std::to_wstring(end) +
+                                    L"\nreboots=2\nsuccess=1\nheadline=As atualizações disponíveis foram processadas — algumas falharam (ver contadores).\n"
+                                    L"repair=Reparado — motivo: 1 atualização(ões) falharam duas vezes. Serviços reiniciados, cache de transferências e catroot2 limpos\n"
+                                    L"post=Ecrã: Resolution set to 1920 x 1080 @ 32-bit.\n"
+                                    L"post=Gráficos (NVIDIA): nvidia_app.exe copiado para o Ambiente de Trabalho.\n"
+                                    L"post=Painel do Windows Update: verificação pedida ao Windows — Definições → Windows Update passa a mostrar a verificação de hoje.\n");
+        stressLog_ = L"• Opened FurMark\r\n• Opened Prime95\r\n• Missing CrystalDiskMark under helpers\r\n";
+        const Report::Document document = buildReport();
+        Report::renderPng(document, (directory / L"7_report_780x620.png").wstring(), 780, 620, 0);
+        Report::renderPng(document, (directory / L"7_report_scrolled_780x620.png").wstring(), 780, 620, 100000);
+        Report::renderPng(document, (directory / L"7_report_600x460.png").wstring(), 600, 460, 0);
+        Report::renderPng(document, (directory / L"7_report_1560x1240.png").wstring(), 1560, 1240, 0);
+        Report::renderPng(document, (directory / L"7_report_scrolled_1560x1240.png").wstring(), 1560, 1240, 100000);
+        // Filter dialog with a typical list.
+        std::vector<UpdateChoice> choices = {
+            {L"2026-12 Atualização Cumulativa para Windows 11 Version 24H2 para sistemas baseados em x64 (KB5051987) (26100.3194)", true},
+            {L"2026-12 Cumulative Update Preview for .NET Framework 3.5 and 4.8.1 for Windows 11, version 24H2 (KB5050577)", false},
+            {L"Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.423.9.0)", true},
+            {L"Intel Corporation - Display - 32.0.101.6078", true},
+            {L"Realtek Semiconductor Corp. - Extension - 10.0.22621.31313", false},
+            {L"Microsoft Edge-Stable Channel Version 132 Update for x64 based Edge-Chromium 132.0.2957.115", true},
+            {L"Windows Malicious Software Removal Tool x64 - v5.131 (KB890830)", true},
+            {L"Lenovo Ltd. - Firmware - 1.44", true}};
+        renderUpdatePickerPng(choices, (directory / L"8_filter_1360x1040.png").wstring(), 1360, 1040);
+        std::error_code removeEc;
+        std::filesystem::remove(ledger, removeEc);
+        std::filesystem::remove(info, removeEc);
+    }
 
     releaseSurfaces();
     ui::shutdown();

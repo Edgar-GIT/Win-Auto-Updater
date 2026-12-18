@@ -20,17 +20,38 @@ Built with MinGW-w64 and CMake (no .NET, Python, Qt, or Electron).
    then `IAutomaticUpdates::DetectNow`), so **Settings → Windows Update** shows today's
    check instead of "last checked months ago"  
 7. Shows the final screen with a session counter — updates installed successfully and
-   the total time, reboots included (both kept in `state.json` across reboots)
+   the total time, reboots included. Each update is counted once by its Windows Update
+   id, although every search (and every reboot) lists the pending ones again; the
+   ledger is `%TEMP%\WinAutoUpdater\update_ledger.txt`, the start time is in `state.json`
+
+Windows Update repair: when the same update fails twice in a session (or two update
+cycles fail in a row), the tool repairs Windows Update once — stops `wuauserv`, `bits` and
+`cryptsvc`, sets aside `SoftwareDistribution\Download` and `catroot2` (renamed to `.bak`;
+the update history is kept), clears the BITS queue, starts the services and tries again.
+
+PC state (final screen and report): Windows activation (WMI `SoftwareLicensingProduct`,
+the same source as `slmgr /dli`) and every present device that Device Manager flags with
+a problem — the yellow triangle — with its problem code in plain Portuguese
+(`CM_Get_DevNode_Status`). Disabled devices are listed separately, not as errors.
+
+**Relatório** (home and final screen) opens a scrollable report: PC state, the last update
+session (every update with installed / failed / skipped and why, number of attempts),
+the Windows Update repair, the final configuration and the test bench. "Guardar em
+ficheiro" writes `Relatorio_<PC>_<date>.txt` (UTF-8) to the Desktop. Data:
+`%TEMP%\WinAutoUpdater\update_ledger.txt` and `last_session.txt`.
 
 Update modes:
 
 | Button | Windows Update search | Notes |
 |---|---|---|
-| **Atualizar tudo** | everything (`IsInstalled=0 and IsHidden=0`) | respects the update filter |
+| **Atualizar tudo** | everything (`IsInstalled=0 and IsHidden=0`) | |
 | **Só Windows** | `Type='Software'` only — Windows, Office, .NET, Defender | also sets the `ExcludeWUDriversInQualityUpdate` policy, so Windows itself does not add drivers |
 | **Só drivers** | `Type='Driver'` only — every device, after `pnputil /scan-devices` | never installs a Windows update; the Settings page is not refreshed in this mode, because that scan would make Windows start its own updates |
 
-Every update is also checked one by one (`IUpdate::get_Type`), so a mode can never install
+The update filter (`helpers\update_filter.txt`) applies to all three modes and matches by
+family: KB numbers, `YYYY-MM` dates and version/build numbers (`(26100.3194)`, `v5.130`,
+`31.0.101.5590`, `Version 131`) are ignored, so blocking an update also blocks its later
+releases. Every update is also checked one by one (`IUpdate::get_Type`), so a mode can never install
 the other kind. "Atualizar tudo" and "Só drivers" remove the driver-exclusion policy a
 previous "Só Windows" run may have left. In every mode the tool still sets the highest
 resolution and copies the AMD/NVIDIA (and Lenovo) installers to the Desktop at the end.
@@ -161,8 +182,10 @@ after recording). The folder `Desktop\programas de teste\` must exist on the PC.
 Buttons: **Open test tools** (launch only, MemTest on top) · **Run stress tests**
 (launch + replay macro) · **Record macro**. Details: [`py_src/README.md`](py_src/README.md).
 
-Once the tools are open, a watcher keeps **powerMAX's GPU test window** above the other
-tools for up to 90 minutes: the powerMAX window that appears after its main UI is made
+After the macro has finished, a watcher keeps **powerMAX's GPU test window** above the
+other tools (up to 90 minutes from launch). During the replay it only observes, so the
+window never covers tools the macro still has to click, and "Open test tools" without a
+macro never raises it. The powerMAX window that appears after its main UI is made
 "always on top", and any FurMark / Prime95 / CrystalDiskMark / MemTest window that gets
 above it loses its own "always on top" flag. (A tool running in exclusive full screen
 cannot be covered by any window.)

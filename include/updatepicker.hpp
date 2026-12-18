@@ -13,3 +13,9 @@ struct UpdateChoice {
 // Modal dialog: scrollable list of pending updates with green/red switches.
 // Returns true if the user pressed "Guardar" (choices updated in place).
 bool showUpdatePickerDialog(HWND parent, HINSTANCE instance, std::vector<UpdateChoice>* choices);
+
+#ifdef SU_UI_SNAPSHOT
+// Developer aid: the dialog rendered into a PNG.
+bool renderUpdatePickerPng(const std::vector<UpdateChoice>& choices, const std::wstring& file, int width,
+                           int height);
+#endif

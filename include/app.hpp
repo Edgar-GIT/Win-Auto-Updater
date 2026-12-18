@@ -7,7 +7,9 @@
 #define _UNICODE
 #endif
 
+#include "health.hpp"
 #include "logger.hpp"
+#include "report.hpp"
 #include "macro.hpp"
 #include "ui.hpp"
 #include "update.hpp"
@@ -49,7 +51,8 @@ private:
         WM_APP_DUMP = WM_APP + 11,
         // WM_APP + 12 is Macro::kStopMessage.
         WM_APP_UNINSTALL_DONE = WM_APP + 13,
-        WM_APP_PHASE = WM_APP + 14
+        WM_APP_PHASE = WM_APP + 14,
+        WM_APP_HEALTH = WM_APP + 15
     };
 
     enum class UpdateMode { Full = 0, NoDrivers = 1, DriversOnly = 2 };
@@ -121,6 +124,7 @@ private:
     RECT statsRect_{};
     RECT activityRect_{};
     RECT detailRect_{};
+    RECT healthRect_{};
     RECT footerTextRect_{};
     int detailScroll_ = 0;
     int detailContentH_ = 0;
@@ -142,10 +146,16 @@ private:
 
     UpdateStats stats_;    // owned/updated by the worker thread
     UpdateStats uiStats_;  // snapshot rendered by the UI thread
-    // The whole update session spans several reboots (state.json): counters of
-    // the runs before this one, and when the first run started (Unix seconds).
-    UpdateStats priorStats_;
+    // The whole update session spans several reboots: when its first run
+    // started (Unix seconds, kept in state.json).
     std::atomic<long long> sessionStartUnix_{0};
+    // Windows Update repair (worker thread): done this session + what it did.
+    bool wuRepaired_ = false;
+    std::wstring repairLog_;
+    // Activation + Device Manager check (filled in the background).
+    Health::Snapshot health_;
+    bool healthReady_ = false;
+    int healthGeneration_ = 0;  // a newer check replaces an older one
     long long doneSeconds_ = 0;  // total session time, frozen on the done screen
 
     int lastPercent_ = 0;
@@ -216,6 +226,12 @@ private:
     void saveExcludedTitles() const;
     void loadExcludedTitles();
     void runPostUpdateTasks();
+    void repairWindowsUpdate(const std::wstring& reason);
+    void startHealthCheck();
+    void drawHealth(ui::Canvas& canvas, const RECT& clip);
+    void showReport();
+    Report::Document buildReport();
+    void saveSessionInfo();
     void runStressTests();
     void openTestTools();
     void launchMonitorTools();

@@ -145,16 +145,9 @@ void toggle(PickerState& s, int index) {
     }
 }
 
-void paintPicker(HWND hwnd, PickerState& s) {
-    PAINTSTRUCT ps{};
-    HDC hdc = BeginPaint(hwnd, &ps);
+void renderPicker(HDC mem, HDC hdc, PickerState& s) {
     const int w = s.width;
     const int h = s.height;
-
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bitmap = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ old = SelectObject(mem, bitmap);
-
     if (s.background == nullptr || s.bgW != w || s.bgH != h) {
         if (s.background) {
             DeleteObject(s.background);
@@ -218,8 +211,7 @@ void paintPicker(HWND hwnd, PickerState& s) {
                                         Color(255, 45, 212, 191));
                 } else {
                     // Blocked: red track with the knob on the left.
-                    canvas.fillRoundGradient(track, 12.0f, Color(255, 248, 113, 113),
-                                             Color(255, 214, 72, 92), false);
+                    canvas.fillRound(track, track.Height / canvas.s(2.0f), ui::color::red());
                     const float knob = track.Height - canvas.s(6.0f);
                     Gdiplus::SolidBrush knobBrush(Color(255, 255, 255, 255));
                     canvas.g().FillEllipse(&knobBrush, track.X + canvas.s(3.0f),
@@ -258,7 +250,17 @@ void paintPicker(HWND hwnd, PickerState& s) {
         button(kCancel, L"Cancelar", ui::ButtonStyle::Glass, ui::Icon::None);
         button(kSave, L"Guardar", ui::ButtonStyle::Primary, ui::Icon::Check);
     }
+}
 
+void paintPicker(HWND hwnd, PickerState& s) {
+    PAINTSTRUCT ps{};
+    HDC hdc = BeginPaint(hwnd, &ps);
+    const int w = s.width;
+    const int h = s.height;
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bitmap = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ old = SelectObject(mem, bitmap);
+    renderPicker(mem, hdc, s);
     BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old);
     DeleteObject(bitmap);
@@ -555,3 +557,43 @@ bool showUpdatePickerDialog(HWND parent, HINSTANCE instance, std::vector<UpdateC
     }
     return false;
 }
+
+#ifdef SU_UI_SNAPSHOT
+bool renderUpdatePickerPng(const std::vector<UpdateChoice>& choices, const std::wstring& file, int width,
+                           int height) {
+    std::vector<UpdateChoice> working = choices;
+    PickerState state;
+    state.choices = &working;
+    state.selected = 1;
+    layoutPicker(state, width, height);
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = SelectObject(mem, dib);
+    renderPicker(mem, screen, state);
+    GdiFlush();
+    CLSID png{};
+    CLSIDFromString(L"{557CF406-1A04-11D3-9A73-0000F81EF32E}", &png);
+    bool ok = false;
+    {
+        Gdiplus::Bitmap image(width, height, width * 4, PixelFormat32bppRGB, static_cast<BYTE*>(bits));
+        ok = image.Save(file.c_str(), &png, nullptr) == Gdiplus::Ok;
+    }
+    SelectObject(mem, old);
+    DeleteObject(dib);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    if (state.background) {
+        DeleteObject(state.background);
+    }
+    return ok;
+}
+#endif

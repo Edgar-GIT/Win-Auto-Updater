@@ -24,6 +24,8 @@ add_executable(SingleUpdate WIN32
     src/stress.cpp
     src/macro.cpp
     src/ui.cpp
+    src/health.cpp
+    src/report.cpp
     # Native test bench (beta) — self-contained, see native_tests/README.md
     native_tests/nt_core.cpp
     native_tests/ram_test.cpp
@@ -98,6 +100,8 @@ target_link_libraries(SingleUpdate PRIVATE
     powrprof
     pdh
     setupapi
+    cfgmgr32
+    wbemuuid
 )
 
 # Developer aid: "SingleUpdate.exe --ui-snapshot <dir>" renders every screen to PNG.

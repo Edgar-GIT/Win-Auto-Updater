@@ -1,5 +1,6 @@
 #include "update.hpp"
 #include "com_ptr.hpp"
+#include "textio.hpp"
 
 #ifndef UNICODE
 #define UNICODE
@@ -16,6 +17,7 @@
 #include <chrono>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -1075,33 +1077,50 @@ std::wstring UpdateEngine::normalizeTitle(std::wstring_view title) {
         return false;
     });
 
-    // Build/revision blobs like 10.0.26100.2454 or (26100.2454)
+    // Version / build numbers: any number with a dot in it, on its own or with a
+    // "v" prefix — 10.0.26100.2454, (26100.2894), v5.130, 1.43, 31.0.101.5590.
+    // Windows 11 24H2 titles carry the build "(26100.xxxx)", which changes
+    // every month, so a single dot must be enough.
     eraseAllRegexLike(out, [](std::wstring& text) {
-        for (size_t i = 0; i + 3 < text.size(); ++i) {
+        const auto boundary = [&text](size_t pos) {
+            return pos == 0 || !std::iswalnum(text[pos - 1]);
+        };
+        for (size_t i = 0; i < text.size(); ++i) {
             if (!(text[i] >= L'0' && text[i] <= L'9')) {
                 continue;
             }
-            size_t j = i;
-            int dots = 0;
-            while (j < text.size() &&
-                   ((text[j] >= L'0' && text[j] <= L'9') || text[j] == L'.')) {
-                if (text[j] == L'.') {
-                    ++dots;
+            size_t start = i;
+            if (!boundary(i)) {
+                if (text[i - 1] == L'v' && boundary(i - 1)) {
+                    start = i - 1;
+                } else {
+                    while (i < text.size() && std::iswalnum(text[i])) {
+                        ++i;
+                    }
+                    continue;
                 }
+            }
+            size_t j = i;
+            while (j < text.size() && ((text[j] >= L'0' && text[j] <= L'9') || text[j] == L'.')) {
                 ++j;
             }
-            if (dots >= 2 && j - i >= 5) {
-                size_t start = i;
-                size_t end = j;
-                if (start > 0 && text[start - 1] == L'(') {
-                    --start;
-                }
-                if (start < i && end < text.size() && text[end] == L')') {
-                    ++end;
-                }
-                text.erase(start, end - start);
-                return true;
+            size_t last = j;
+            while (last > i && text[last - 1] == L'.') {
+                --last;  // a full stop after a number is not part of it
             }
+            const bool dotted = text.find(L'.', i) < last;
+            const bool standalone = last == text.size() || !std::iswalnum(text[last]);
+            if (!dotted || !standalone) {
+                i = j;
+                continue;
+            }
+            size_t end = last;
+            if (start > 0 && text[start - 1] == L'(' && end < text.size() && text[end] == L')') {
+                --start;
+                ++end;
+            }
+            text.erase(start, end - start);
+            return true;
         }
         return false;
     });
@@ -1125,7 +1144,32 @@ std::wstring UpdateEngine::normalizeTitle(std::wstring_view title) {
     while (!collapsed.empty() && collapsed.back() == L' ') {
         collapsed.pop_back();
     }
-    return collapsed;
+
+    // "Version 131" (Edge) / "versão 5": a plain number after the word version.
+    std::wstring result;
+    std::wstring previous;
+    size_t pos = 0;
+    while (pos < collapsed.size()) {
+        size_t next = collapsed.find(L' ', pos);
+        if (next == std::wstring::npos) {
+            next = collapsed.size();
+        }
+        const std::wstring token = collapsed.substr(pos, next - pos);
+        const bool number = !token.empty() &&
+                            std::all_of(token.begin(), token.end(),
+                                        [](wchar_t c) { return c >= L'0' && c <= L'9'; });
+        const bool afterVersion = previous == L"version" || previous == L"versão" ||
+                                  previous == L"versao" || previous == L"versión";
+        if (!(number && afterVersion)) {
+            if (!result.empty()) {
+                result.push_back(L' ');
+            }
+            result += token;
+        }
+        previous = token;
+        pos = next + 1;
+    }
+    return result;
 }
 
 bool UpdateEngine::isTitleBlocked(std::wstring_view title,
@@ -1315,6 +1359,291 @@ bool UpdateEngine::rescanDevices(std::wstring* detail) {
     return ran && code == 0;
 }
 
+// Stable identity of an update across searches and reboots.
+static std::wstring updateKey(IUpdate* update, const std::wstring& title) {
+    ComPtr<IUpdateIdentity> identity;
+    if (SUCCEEDED(update->get_Identity(identity.put())) && identity) {
+        BSTR id = nullptr;
+        if (SUCCEEDED(identity->get_UpdateID(&id)) && id != nullptr) {
+            std::wstring key(id);
+            SysFreeString(id);
+            if (!key.empty()) {
+                return key;
+            }
+        }
+    }
+    return L"title:" + title;
+}
+
+namespace {
+
+// One ledger line: "<outcome><downloaded><antivirus>\t<fails>\t<id>\t<title>\t<note>".
+std::wstring cleanField(std::wstring text) {
+    for (wchar_t& c : text) {
+        if (c == L'\t' || c == L'\r' || c == L'\n') {
+            c = L' ';
+        }
+    }
+    return text;
+}
+
+std::vector<std::wstring> splitTabs(const std::wstring& line) {
+    std::vector<std::wstring> fields;
+    size_t start = 0;
+    for (;;) {
+        const size_t tab = line.find(L'\t', start);
+        fields.push_back(line.substr(start, tab == std::wstring::npos ? std::wstring::npos : tab - start));
+        if (tab == std::wstring::npos) {
+            break;
+        }
+        start = tab + 1;
+    }
+    return fields;
+}
+
+}  // namespace
+
+std::vector<UpdateEngine::LedgerRow> UpdateEngine::readLedger(const std::filesystem::path& file) {
+    std::vector<LedgerRow> rows;
+    const std::wstring content = textio::readFile(file);
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t end = content.find(L'\n', pos);
+        if (end == std::wstring::npos) {
+            end = content.size();
+        }
+        std::wstring line = content.substr(pos, end - pos);
+        pos = end + 1;
+        if (!line.empty() && line.back() == L'\r') {
+            line.pop_back();
+        }
+        const auto fields = splitTabs(line);
+        if (fields.size() < 3 || fields[0].size() < 3) {
+            continue;
+        }
+        LedgerRow row;
+        row.outcome = fields[0][0];
+        row.downloaded = fields[0][1] == L'1';
+        row.antivirus = fields[0][2] == L'1';
+        row.failCount = _wtoi(fields[1].c_str());
+        // fields[2] is the id
+        row.title = fields.size() > 3 ? fields[3] : fields[2];
+        row.note = fields.size() > 4 ? fields[4] : std::wstring();
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+void UpdateEngine::useLedger(const std::filesystem::path& file, bool resume) {
+    ledgerFile_ = file;
+    ledger_.clear();
+    std::error_code ec;
+    if (!resume) {
+        std::filesystem::remove(file, ec);
+    } else {
+        const std::wstring content = textio::readFile(file);
+        size_t pos = 0;
+        while (pos < content.size()) {
+            size_t end = content.find(L'\n', pos);
+            if (end == std::wstring::npos) {
+                end = content.size();
+            }
+            std::wstring line = content.substr(pos, end - pos);
+            pos = end + 1;
+            if (!line.empty() && line.back() == L'\r') {
+                line.pop_back();
+            }
+            const auto fields = splitTabs(line);
+            if (fields.size() < 3 || fields[0].size() < 3 || fields[2].empty()) {
+                continue;
+            }
+            LedgerEntry entry;
+            entry.outcome = static_cast<Outcome>(fields[0][0]);
+            entry.downloaded = fields[0][1] == L'1';
+            entry.antivirus = fields[0][2] == L'1';
+            entry.failCount = _wtoi(fields[1].c_str());
+            entry.title = fields.size() > 3 ? fields[3] : std::wstring();
+            entry.note = fields.size() > 4 ? fields[4] : std::wstring();
+            ledger_[fields[2]] = entry;
+        }
+    }
+    ledgerChanged();
+}
+
+int UpdateEngine::repeatedFailures() const {
+    int count = 0;
+    for (const auto& [key, entry] : ledger_) {
+        if (entry.outcome == Outcome::Failed && entry.failCount >= 2) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void UpdateEngine::ledgerFound(const std::wstring& key, const std::wstring& title, bool antivirus) {
+    auto [it, inserted] = ledger_.try_emplace(key);
+    if (antivirus) {
+        it->second.antivirus = true;
+    }
+    if (it->second.title.empty()) {
+        it->second.title = title;
+    }
+    if (inserted) {
+        ledgerChanged();
+    }
+}
+
+void UpdateEngine::ledgerSet(const std::wstring& key, Outcome outcome, const std::wstring& note) {
+    LedgerEntry& entry = ledger_[key];
+    // Installed is final: a later search can list an installed update again
+    // (pending reboot) without that turning into a skip or a failure.
+    if (entry.outcome == Outcome::Installed && outcome != Outcome::Installed) {
+        return;
+    }
+    if (outcome == Outcome::Failed) {
+        ++entry.failCount;
+    }
+    entry.outcome = outcome;
+    if (!note.empty() || outcome == Outcome::Installed) {
+        entry.note = note;
+    }
+    ledgerChanged();
+}
+
+void UpdateEngine::ledgerDownloaded(const std::wstring& key) {
+    ledger_[key].downloaded = true;
+    ledgerChanged();
+}
+
+void UpdateEngine::ledgerChanged() {
+    UpdateStats stats;
+    for (const auto& [key, entry] : ledger_) {
+        ++stats.found;
+        stats.downloaded += entry.downloaded ? 1 : 0;
+        switch (entry.outcome) {
+            case Outcome::Installed:
+                ++stats.installed;
+                stats.avUpdated += entry.antivirus ? 1 : 0;
+                break;
+            case Outcome::Skipped:
+                ++stats.skipped;
+                stats.avFailed += entry.antivirus ? 1 : 0;
+                break;
+            case Outcome::Failed:
+                ++stats.failed;
+                break;
+            case Outcome::Pending:
+                break;
+        }
+    }
+    stats.finished = stats.installed + stats.skipped + stats.failed;
+    totals_ = stats;
+
+    if (!ledgerFile_.empty()) {
+        std::wstring text;
+        for (const auto& [key, entry] : ledger_) {
+            text += static_cast<wchar_t>(entry.outcome);
+            text += entry.downloaded ? L'1' : L'0';
+            text += entry.antivirus ? L'1' : L'0';
+            text += L'\t' + std::to_wstring(entry.failCount) + L'\t' + cleanField(key) + L'\t' +
+                    cleanField(entry.title) + L'\t' + cleanField(entry.note) + L'\n';
+        }
+        textio::writeFile(ledgerFile_, text);
+    }
+    notifyStats();
+}
+
+namespace {
+
+bool controlService(SC_HANDLE manager, const wchar_t* name, bool start) {
+    SC_HANDLE service = OpenServiceW(manager, name, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+    if (service == nullptr) {
+        return false;
+    }
+    SERVICE_STATUS status{};
+    if (start) {
+        StartServiceW(service, 0, nullptr);
+    } else {
+        ControlService(service, SERVICE_CONTROL_STOP, &status);
+    }
+    const DWORD wanted = start ? SERVICE_RUNNING : SERVICE_STOPPED;
+    bool reached = false;
+    for (int i = 0; i < 60; ++i) {
+        if (QueryServiceStatus(service, &status) && status.dwCurrentState == wanted) {
+            reached = true;
+            break;
+        }
+        Sleep(500);
+    }
+    CloseServiceHandle(service);
+    return reached;
+}
+
+// Renames a folder to "<name>.bak" (replacing an older .bak). Windows creates a
+// fresh one when the services start again.
+bool setAside(const std::filesystem::path& folder, std::wstring* notes) {
+    std::error_code ec;
+    if (!std::filesystem::exists(folder, ec)) {
+        return true;
+    }
+    const std::filesystem::path backup = folder.wstring() + L".bak";
+    std::filesystem::remove_all(backup, ec);
+    std::filesystem::rename(folder, backup, ec);
+    if (ec) {
+        *notes += folder.filename().wstring() + L" could not be renamed. ";
+        return false;
+    }
+    *notes += folder.filename().wstring() + L" reset. ";
+    return true;
+}
+
+}  // namespace
+
+bool UpdateEngine::repairComponents(std::wstring* detail) {
+    std::wstring notes;
+    SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (manager == nullptr) {
+        if (detail) {
+            *detail = L"Service Control Manager unavailable.";
+        }
+        return false;
+    }
+    const wchar_t* services[] = {L"wuauserv", L"bits", L"cryptsvc"};
+    bool stopped = true;
+    for (const wchar_t* name : services) {
+        if (!controlService(manager, name, false)) {
+            notes += std::wstring(name) + L" did not stop. ";
+            stopped = false;
+        }
+    }
+
+    wchar_t windowsDir[MAX_PATH]{};
+    GetWindowsDirectoryW(windowsDir, MAX_PATH);
+    const std::filesystem::path windows(windowsDir);
+    bool ok = setAside(windows / L"SoftwareDistribution" / L"Download", &notes);
+    setAside(windows / L"System32" / L"catroot2", &notes);
+
+    wchar_t programData[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"ProgramData", programData, MAX_PATH) > 0) {
+        std::error_code ec;
+        const auto queue = std::filesystem::path(programData) / L"Microsoft" / L"Network" / L"Downloader";
+        for (const wchar_t* file : {L"qmgr0.dat", L"qmgr1.dat"}) {
+            std::filesystem::remove(queue / file, ec);
+        }
+    }
+
+    for (const wchar_t* name : {L"cryptsvc", L"bits", L"wuauserv"}) {
+        if (!controlService(manager, name, true)) {
+            notes += std::wstring(name) + L" did not start (Windows starts it on demand). ";
+        }
+    }
+    CloseServiceHandle(manager);
+    if (detail) {
+        *detail = notes;
+    }
+    return ok && stopped;
+}
+
 void UpdateEngine::refreshFinished() {
     totals_.finished = totals_.installed + totals_.skipped + totals_.failed;
 }
@@ -1475,9 +1804,14 @@ UpdateEngine::Result UpdateEngine::runCycle() {
 
         const long count = collectionCount(updates.get());
         result.updatesFound = static_cast<int>(count);
-        totals_.found += static_cast<int>(count);
-        refreshFinished();
-        notifyStats();
+        for (long i = 0; i < count; ++i) {
+            ComPtr<IUpdate> listed;
+            if (SUCCEEDED(updates->get_Item(i, listed.put())) && listed) {
+                const std::wstring listedTitle = updateTitle(listed.get());
+                ledgerFound(updateKey(listed.get(), listedTitle), listedTitle,
+                            isDefenderRelatedUpdate(listed.get(), listedTitle));
+            }
+        }
 
         if (count == 0) {
             log(L"No pending updates found. Checking for installed updates needing restart...");
@@ -1542,20 +1876,23 @@ UpdateEngine::Result UpdateEngine::runCycle() {
 
         // Records a failure (both cycle-local and cumulative) and keeps the
         // title around so it can be re-verified against the final system state.
+        std::unordered_map<std::wstring, std::wstring> keyOfTitle;
+        std::wstring key;  // ledger key of the update being processed
         const auto markFailure = [&](const std::wstring& title, const std::wstring& reason) {
             ++failed;
             failedTitles.push_back(title);
+            keyOfTitle[title] = key;
             failureLog += L"- " + title + L": " + reason + L"\r\n";
-            totals_.failed += 1;
-            refreshFinished();
-            notifyStats();
+            ledgerSet(key, Outcome::Failed, reason);
         };
         const auto markInstalled = [&](const std::wstring& title) {
             ++installed;
-            totals_.installed += 1;
-            refreshFinished();
-            notifyStats();
+            ledgerSet(key, Outcome::Installed);
             log(L"Installed: " + title);
+        };
+        const auto markSkipped = [&](const std::wstring& reason) {
+            ++skipped;
+            ledgerSet(key, Outcome::Skipped, reason);
         };
 
         for (long i = 0; i < count; ++i) {
@@ -1563,13 +1900,11 @@ UpdateEngine::Result UpdateEngine::runCycle() {
             if (FAILED(updates->get_Item(i, update.put())) || !update) {
                 ++failed;
                 failureLog += L"- Unknown update: could not read entry.\r\n";
-                totals_.failed += 1;
-                refreshFinished();
-                notifyStats();
                 continue;
             }
 
             const std::wstring title = updateTitle(update.get());
+            key = updateKey(update.get(), title);
 
             // The search is already limited to one type; this double-checks it so
             // "only drivers" can never install a Windows update and vice versa.
@@ -1580,10 +1915,8 @@ UpdateEngine::Result UpdateEngine::runCycle() {
                     if (isDriver != (scope_ == Scope::DriversOnly)) {
                         log(L"Skipped (" + std::wstring(isDriver ? L"driver" : L"not a driver") +
                             L", outside this mode): " + title);
-                        ++skipped;
-                        totals_.skipped += 1;
-                        refreshFinished();
-                        notifyStats();
+                        markSkipped(isDriver ? L"driver — fora do modo só Windows"
+                                             : L"não é driver — fora do modo só drivers");
                         continue;
                     }
                 }
@@ -1594,10 +1927,7 @@ UpdateEngine::Result UpdateEngine::runCycle() {
                  (!excludedNormalized_.empty() &&
                   excludedNormalized_.count(normalizeTitle(title)) > 0))) {
                 log(L"Skipped (filtro updates, match por família/KB-agnóstico): " + title);
-                ++skipped;
-                totals_.skipped += 1;
-                refreshFinished();
-                notifyStats();
+                markSkipped(L"bloqueada pelo filtro de updates");
                 continue;
             }
 
@@ -1627,9 +1957,7 @@ UpdateEngine::Result UpdateEngine::runCycle() {
                     if (avDownload.ok || updateAlreadyDownloaded(update.get())) {
                         if (avDownload.ok) {
                             ++downloaded;
-                            totals_.downloaded += 1;
-                            refreshFinished();
-                            notifyStats();
+                            ledgerDownloaded(key);
                         }
                         notify(Phase::Installing, L"A instalar a atualização do antivírus...");
                         const StepOutcome avInstall =
@@ -1662,7 +1990,6 @@ UpdateEngine::Result UpdateEngine::runCycle() {
                 }
 
                 if (avOk) {
-                    totals_.avUpdated += 1;
                     markInstalled(title);
                     if (avReboot) {
                         rebootRequired = true;
@@ -1672,11 +1999,7 @@ UpdateEngine::Result UpdateEngine::runCycle() {
                 } else {
                     log(L"Antivirus update could not be applied (non-fatal): " + title + L" — " +
                         avDetail);
-                    ++skipped;
-                    totals_.skipped += 1;
-                    totals_.avFailed += 1;
-                    refreshFinished();
-                    notifyStats();
+                    markSkipped(L"antivírus não aplicado — " + avDetail);
                 }
                 continue;
             }
@@ -1705,9 +2028,7 @@ UpdateEngine::Result UpdateEngine::runCycle() {
                 log(L"Download reported a problem but the update is already present: " + title);
             } else {
                 ++downloaded;
-                totals_.downloaded += 1;
-                refreshFinished();
-                notifyStats();
+                ledgerDownloaded(key);
             }
 
             notify(Phase::Installing, L"A instalar a atualização...");
@@ -1771,8 +2092,7 @@ UpdateEngine::Result UpdateEngine::runCycle() {
                             log(L"  Verified installed (no longer pending): " + title);
                             --failed;
                             ++installed;
-                            totals_.failed = std::max(0, totals_.failed - 1);
-                            totals_.installed += 1;
+                            ledgerSet(keyOfTitle[title], Outcome::Installed);
                         }
                     }
                     failedTitles = std::move(stillFailed);

@@ -571,6 +571,28 @@ void Canvas::icon(Icon icon, const RectF& box, Color color) {
                        290.0f);
             line(0.5f, 0.08f, 0.5f, 0.46f);
             break;
+        case Icon::Warning: {
+            // Device Manager's yellow triangle.
+            const PointF triangle[3] = {PointF(X(0.5f), Y(0.10f)), PointF(X(0.94f), Y(0.88f)),
+                                        PointF(X(0.06f), Y(0.88f))};
+            g_.DrawPolygon(&pen, triangle, 3);
+            line(0.5f, 0.38f, 0.5f, 0.60f);
+            g_.FillEllipse(&brush, X(0.5f) - stroke * 0.7f, Y(0.74f) - stroke * 0.7f, stroke * 1.4f,
+                           stroke * 1.4f);
+            break;
+        }
+        case Icon::Shield:
+            poly({PointF(0.5f, 0.08f), PointF(0.86f, 0.22f), PointF(0.82f, 0.56f),
+                  PointF(0.5f, 0.92f), PointF(0.18f, 0.56f), PointF(0.14f, 0.22f),
+                  PointF(0.5f, 0.08f)});
+            break;
+        case Icon::Document:
+            poly({PointF(0.22f, 0.08f), PointF(0.62f, 0.08f), PointF(0.80f, 0.26f),
+                  PointF(0.80f, 0.92f), PointF(0.22f, 0.92f), PointF(0.22f, 0.08f)});
+            line(0.34f, 0.46f, 0.68f, 0.46f);
+            line(0.34f, 0.62f, 0.68f, 0.62f);
+            line(0.34f, 0.78f, 0.56f, 0.78f);
+            break;
         case Icon::None:
             break;
     }

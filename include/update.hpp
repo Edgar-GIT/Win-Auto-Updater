@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -69,6 +70,32 @@ public:
         scope_ = scope;
     }
 
+    // Every update of the session is counted once, by its Windows Update id,
+    // even though each search (and each reboot) lists the pending ones again.
+    // The ledger lives in this file so the counts survive reboots; resume=false
+    // starts a new session (the file is cleared).
+    void useLedger(const std::filesystem::path& file, bool resume);
+
+    // One update of the session, as the ledger file records it (for the report).
+    struct LedgerRow {
+        wchar_t outcome = L'P';  // P pending, I installed, S skipped, F failed
+        bool downloaded = false;
+        bool antivirus = false;
+        int failCount = 0;
+        std::wstring title;
+        std::wstring note;  // why it was skipped / how it failed
+    };
+    static std::vector<LedgerRow> readLedger(const std::filesystem::path& file);
+
+    // Updates of this session that already failed at least twice and are still
+    // not installed — the signal to repair Windows Update's components.
+    int repeatedFailures() const;
+
+    // Standard Windows Update repair: stops wuauserv / BITS / cryptsvc, sets
+    // aside the download cache (SoftwareDistribution\Download), catroot2 and the
+    // BITS queue, then starts the services again. Update history is kept.
+    static bool repairComponents(std::wstring* detail);
+
     void setStatusCallback(StatusCallback callback);
     void setLogCallback(LogCallback callback);
     void setProgressCallback(ProgressCallback callback);
@@ -112,6 +139,21 @@ private:
     StatsCallback statsCallback_;
 
     UpdateStats totals_;
+    enum class Outcome : wchar_t { Pending = L'P', Installed = L'I', Skipped = L'S', Failed = L'F' };
+    struct LedgerEntry {
+        Outcome outcome = Outcome::Pending;
+        bool downloaded = false;
+        bool antivirus = false;
+        int failCount = 0;
+        std::wstring title;
+        std::wstring note;
+    };
+    std::unordered_map<std::wstring, LedgerEntry> ledger_;
+    std::filesystem::path ledgerFile_;
+    void ledgerFound(const std::wstring& key, const std::wstring& title, bool antivirus);
+    void ledgerSet(const std::wstring& key, Outcome outcome, const std::wstring& note = {});
+    void ledgerDownloaded(const std::wstring& key);
+    void ledgerChanged();
     Scope scope_ = Scope::All;
     const wchar_t* criteria() const;
     // Attempts per antivirus update family (normalized title) — bounds retries so a
